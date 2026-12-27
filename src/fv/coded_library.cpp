@@ -281,7 +281,12 @@ EntryFunction load(const Source& src, std::ostream& log) {
     }
     const std::string source = generateSource(src);
     const std::string cxx = compiler();
-    const std::string flags = "-std=c++17 -O2 -fPIC -shared";
+#ifdef __APPLE__
+    // On case-insensitive volumes the generated Time.H can shadow <time.h>.
+    const std::string flags = "-std=c++17 -O2 -fPIC -shared -idirafter ";
+#else
+    const std::string flags = "-std=c++17 -O2 -fPIC -shared -I";
+#endif
     const std::string constants = constantsHeaderText();
     const std::string key = hex(fnv1a(apiHeaderText + abiHeaderText + constants + source + cxx + flags));
     // Outside OpenFOAM's dynamicCode/<name> (whose whole tree OpenFOAM's
@@ -369,7 +374,7 @@ EntryFunction load(const Source& src, std::ostream& log) {
         log << "Creating new library in \"" << lib.string() << "\"\n";
         const fs::path tmp = lib.string() + ".tmp" + std::to_string(::getpid());
         const fs::path out = dir / ("compile" + std::to_string(::getpid()) + ".log");
-        const std::string cmd = cxx + " " + flags + " -I" + quoteShell(dir.string()) + " -o " +
+        const std::string cmd = cxx + " " + flags + quoteShell(dir.string()) + " -o " +
                                 quoteShell(tmp.string()) + " " + quoteShell((dir / "code.C").string()) + " > " +
                                 quoteShell(out.string()) + " 2>&1";
         const int rc = std::system(cmd.c_str());

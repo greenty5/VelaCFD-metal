@@ -1,0 +1,1 @@
+- Coded boundary conditions and function objects compile on case-insensitive macOS volumes, where the generated `Time.H` shadowed the system `<time.h>`.
