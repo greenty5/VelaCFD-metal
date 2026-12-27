@@ -64,6 +64,16 @@ public:
     // accumulate: x += the result instead of x = the result.
     void vcycle(Span<scalar> x, Span<const scalar> b, bool symmetric, bool accumulate = false);
 
+    // Borrowed views for backends using the same aggregation and Galerkin
+    // setup. Refresh after each update. Level zero has no transfer map.
+    struct CycleView {
+        const LduMatrix& matrix;
+        Span<const label> aggregate, offsets, fineCells;
+        Span<const scalar> inverse;
+        label sweeps;
+    };
+    CycleView cycleView(label level) const;
+
     label nLevels() const { return static_cast<label>(levels_.size()); }
     label nCells(label level) const;
     // A new hierarchy, which solvers with the same hierarchy settings can

@@ -2,6 +2,7 @@ cmake_minimum_required(VERSION 3.24)
 
 project(VelaCFD VERSION 0.10.0 DESCRIPTION "GPU-native finite-volume CFD with OpenFOAM case compatibility" LANGUAGES CXX)
 
+option(VELA_ENABLE_METAL_LINALG "Experimental Metal pressure solver for CPU FP64" OFF)
 option(VELA_ENABLE_CUDA "Build the CUDA backend (otherwise the CPU reference backend)" ON)
 option(VELA_SINGLE_PRECISION "Use float instead of double for vela::scalar" OFF)
 option(VELA_BUILD_TESTS "Build unit tests" ON)
@@ -591,6 +592,16 @@ set_source_files_properties(src/mesh/overset_overlap_device.cpp PROPERTIES COMPI
 
 add_library(vela STATIC ${VELA_HOST_SOURCES} ${VELA_CUDA_SOURCES})
 add_library(Vela::vela ALIAS vela)
+if(VELA_ENABLE_METAL_LINALG)
+  if(NOT APPLE OR VELA_ENABLE_CUDA OR VELA_SINGLE_PRECISION OR VELA_ENABLE_MPI)
+    message(FATAL_ERROR "Metal requires macOS CPU FP64 with CUDA and MPI disabled")
+  endif()
+  enable_language(OBJCXX)
+  target_sources(vela PRIVATE src/linalg/metal_pressure.mm)
+  set_source_files_properties(src/linalg/metal_pressure.mm PROPERTIES COMPILE_OPTIONS "-fobjc-arc;-std=c++17")
+  set_property(SOURCE src/linalg/solver.cpp APPEND PROPERTY COMPILE_DEFINITIONS VELA_ENABLE_METAL_LINALG)
+  target_link_libraries(vela PRIVATE "-framework Metal" "-framework Foundation")
+endif()
 target_include_directories(vela PUBLIC ${PROJECT_SOURCE_DIR}/include)
 target_include_directories(vela PRIVATE ${PROJECT_SOURCE_DIR}/src/fv ${PROJECT_SOURCE_DIR}/src/fv/coded)
 # codedFixedValue loads the libraries it compiles.

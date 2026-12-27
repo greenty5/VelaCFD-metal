@@ -1,6 +1,9 @@
 // VelaCFD - GPU-native finite-volume CFD
 // SPDX-License-Identifier: LicenseRef-PolyForm-Noncommercial-1.0.0
 #include "vela/linalg/solver.hpp"
+#ifdef VELA_ENABLE_METAL_LINALG
+#include "vela/linalg/metal_pressure.hpp"
+#endif
 
 #include <algorithm>
 #include <cstdio>
@@ -140,6 +143,13 @@ std::unique_ptr<Preconditioner> makePreconditioner(const SolverControls& c, cons
 namespace {
 std::unique_ptr<LinearSolver> makeOneSolver(const SolverControls& c) {
     const std::string& s = c.solver;
+    if (s == "MetalPCG" || s == "MetalPBiCG" || s == "MetalPBiCGStab" || s == "MetalSmoothSolver") {
+#ifdef VELA_ENABLE_METAL_LINALG
+        return std::make_unique<MetalLinearSolver>(c);
+#else
+        throw std::invalid_argument(s + " requires VELA_ENABLE_METAL_LINALG=ON");
+#endif
+    }
     if (s == "PCG" || s == "PPCG" || s == "PPCR") return std::make_unique<PCG>(c);
     if (s == "PBiCGStab") return std::make_unique<PBiCGStab>(c);
     if (s == "PBiCG") return std::make_unique<PBiCG>(c);

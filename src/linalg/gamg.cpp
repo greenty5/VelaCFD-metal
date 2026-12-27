@@ -1915,6 +1915,24 @@ void GAMGHierarchy::update(const LduMatrix& A) {
     if (mixed_) refreshSingle();
 }
 
+GAMGHierarchy::CycleView GAMGHierarchy::cycleView(label l) const {
+    const auto& lev = *levels_.at(l);
+    CycleView view{matrix(l), {}, {}, {}, {}, 0};
+    if (l > 0) {
+        view.aggregate = lev.m->agg.cspan();
+        view.offsets = lev.m->cellOffsets.cspan();
+        view.fineCells = lev.m->fineCells.cspan();
+    }
+    if (l+1 == nLevels()) {
+        if (coarseDenseN_ > 0) view.inverse = {coarseInv_.data(), coarseDenseN_*coarseDenseN_};
+    } else {
+        label post;
+        bool scale;
+        levelSweeps(l, true, view.sweeps, post, scale);
+    }
+    return view;
+}
+
 void GAMGHierarchy::updateDiagonal(const LduMatrix& A) {
     const label nL = static_cast<label>(levels_.size());
     if (!fineAddr_ || &A.addressing() != fineAddr_ || A.addressing().id() != fineId_ || fine_ != &A || nL == 0 ||
