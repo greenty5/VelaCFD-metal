@@ -2,7 +2,7 @@
 Run from a build with both OpenMP and Metal:
 python3 -B ../../tests/solvers/metal_cpu_threads.py FRESH_DIR SIDE STEPS REPEATS MODE... > results.csv
 MODE is cpu:THREADS (GAMG-PCG and DILU-PBiCGStab), gamg:THREADS (GAMG and symGaussSeidel) or
-metal:THREADS:OMEGA (host threads, GAMG relaxation). The first MODE is the reference for the field differences.
+metal:THREADS[:KEY=VALUE...] (host threads, entries of the pressure solver). The first MODE is the reference for the field differences.
 The time step keeps nu*dt/h^2 = 10: two pressure corrections diverge at 30 and above on 1000 x 1000 cells.
 """
 import csv
@@ -34,12 +34,13 @@ def setup(root, side, steps):
 
 
 def solve(template, env, case, mode, steps):
-    kind, threads, *omega = mode.split(':')
+    kind, threads, *options = mode.split(':')
     shutil.copytree(template, case)
     env = dict(env, OMP_NUM_THREADS=threads)
     if kind == 'metal':
-        env.update(VELA_METAL_PROFILE='1', VELA_METAL_GAMG_OMEGA=omega[0])
-    configure(case, 'GAMG', 'DILU', kind == 'metal', kind == 'metal')
+        env['VELA_METAL_PROFILE'] = '1'
+    configure(case, 'GAMG', 'DILU', kind == 'metal', kind == 'metal',
+              ''.join(o.replace('=', ' ')+'; ' for o in options))
     if kind == 'gamg':
         path = case/'system/fvSolution'
         text = path.read_text().replace('solver PCG; preconditioner GAMG; nVcycles 1;', 'solver GAMG; smoother GaussSeidel;')
@@ -71,14 +72,14 @@ def main(root, side, steps, repeats, modes):
         k = trial % len(modes)
         rows = {}
         for mode in modes[k:] + modes[:k]:
-            case = root/f"{mode.replace(':', '_')}_{trial}"
+            case = root/f"{re.sub('[:=]', '_', mode)}_{trial}"
             rows[mode] = dict(cells=side**2, steps=steps, trial=trial, mode=mode, **solve(template, env, case, mode, steps))
             if trial:
                 shutil.rmtree(case)  # Repeats are deterministic; keep the logs and the first fields.
         for mode in modes:
             for name in ('U', 'p'):
                 rows[mode][name+'_rel_L2'] = '' if trial else norm_difference(
-                    root/f"{modes[0].replace(':', '_')}_0", root/f"{mode.replace(':', '_')}_0", name)
+                    root/f"{re.sub('[:=]', '_', modes[0])}_0", root/f"{re.sub('[:=]', '_', mode)}_0", name)
             if out is None:
                 out = csv.DictWriter(sys.stdout, fieldnames=rows[mode].keys())
                 out.writeheader()

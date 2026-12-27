@@ -38,6 +38,7 @@ kernel void incomplete(device const State& state [[buffer(6)]],
 struct CycleParams {
     float omega;
     int delta[4];
+    float coarse;  // scale of the coarse-grid correction
 };
 
 inline float subtractNeighbours(float s, int row, device const int* offsets,
@@ -72,6 +73,8 @@ kernel void multigrid(device const State& state [[buffer(6)]],
                       device const int* map [[buffer(28)]],
                       device const int* fineCells [[buffer(29)]],
                       device float* other [[buffer(30)]],
+                      device float* next [[buffer(17)]],
+                      constant float2* poly [[buffer(16)]],
                       uint i [[thread_position_in_grid]]) {
     if (state.steps) return;
     const float omega = params.omega;
@@ -138,6 +141,60 @@ kernel void multigrid(device const State& state [[buffer(6)]],
     case 4:
         x[i] += other[map[i]];
         break;
+    // Chebyshev smoothing without colours: next = x + c.x*(x - next) + c.y*(b-Ax)/diag, where next holds the
+    // previous iterate, with c = poly[0] in the first step and poly[1] in the second. Stage 10 combines both
+    // steps from zero.
+    case 10: {
+        const int row = i;
+        float s = b[row];
+        const int first = offsets[row];
+        if (first < 0) {
+            for (int k = 0; k < 4; ++k) {
+                const int c = row+params.delta[k];
+                s -= values[(~first)+k]*(poly[0].y*b[c]/diag[c]);
+            }
+        } else {
+            int end = offsets[row+1];
+            if (end < 0) end = ~end;
+            for (int j = first; j < end; ++j) s -= values[j]*(poly[0].y*b[cols[j]]/diag[cols[j]]);
+        }
+        const float x1 = poly[0].y*b[row]/diag[row];
+        next[row] = x1 + poly[1].x*x1 + poly[1].y*(s/diag[row]-x1);
+        break;
+    }
+    case 11:
+    case 12: {
+        constant float2& c = poly[args.y-11];
+        const float s = subtractNeighbours(b[i], i, offsets, cols, values, x, params)/diag[i] - x[i];
+        next[i] = x[i] + c.x*(x[i]-next[i]) + c.y*s;
+        break;
+    }
+    case 13: {
+        // First step after the coarse correction, applied on the fly.
+        const int row = i;
+        float s = b[row];
+        const int first = offsets[row];
+        if (first < 0) {
+            for (int k = 0; k < 4; ++k) {
+                const int c = row+params.delta[k];
+                s -= values[(~first)+k]*(x[c]+params.coarse*other[map[c]]);
+            }
+        } else {
+            int end = offsets[row+1];
+            if (end < 0) end = ~end;
+            for (int j = first; j < end; ++j) s -= values[j]*(x[cols[j]]+params.coarse*other[map[cols[j]]]);
+        }
+        const float x0 = x[row]+params.coarse*other[map[row]];
+        next[row] = x0 + poly[0].y*(s/diag[row]-x0);
+        break;
+    }
+    case 14: {
+        // Second step after stage 13: next still lacks the coarse correction.
+        const float s = subtractNeighbours(b[i], i, offsets, cols, values, x, params)/diag[i] - x[i];
+        const float x0 = next[i]+params.coarse*other[map[i]];
+        next[i] = x[i] + poly[1].x*(x[i]-x0) + poly[1].y*s;
+        break;
+    }
     }
 }
 )msl"

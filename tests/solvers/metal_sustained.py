@@ -16,7 +16,7 @@ from metal_cavity_compare import configure, prepare
 
 def run(root, old, new):
     template, env = prepare(root, 1000, 100)
-    configure(template, 'GAMG', 'DILU', True, True)
+    configure(template, 'GAMG', 'DILU', True, True, 'metalSmoother GaussSeidel; ')
     path = template/'system/controlDict'
     cfg = path.read_text().replace('writeInterval 100;', 'writeInterval 10;')
     cfg = re.sub(r'endTime [\d.]+; deltaT [\d.]+;', 'endTime 0.000100; deltaT 0.000001;', cfg)

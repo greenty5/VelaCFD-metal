@@ -184,6 +184,9 @@ linalg::SolverControls solverControls(const io::Dictionary& d) {
         g.readIfPresent("faceAreaWeights", c.faceAreaWeights);
         g.readIfPresent("mixedPrecision", c.mixedPrecision);
         g.readIfPresent("nVcycles", c.nVcycles);
+        g.readIfPresent("metalSmoother", c.metalSmoother);
+        g.readIfPresent("metalCoarseScale", c.metalCoarseScale);
+        g.readIfPresent("metalRelaxation", c.metalRelaxation);
     };
     readGAMG(d);
     const io::Entry* pe = d.findEntry("preconditioner");
@@ -197,6 +200,12 @@ linalg::SolverControls solverControls(const io::Dictionary& d) {
     if (c.faceAreaWeights != "directional" && c.faceAreaWeights != "magnitude") {
         throw std::runtime_error(d.path() + ": faceAreaWeights " + c.faceAreaWeights + " (directional or magnitude)");
     }
+    if (c.metalSmoother != "Chebyshev" && c.metalSmoother != "GaussSeidel")
+        throw std::runtime_error(d.path() + ": metalSmoother " + c.metalSmoother + " (Chebyshev or GaussSeidel)");
+    if (!(c.metalCoarseScale > 0 && c.metalCoarseScale <= 2))
+        throw std::runtime_error(d.path() + ": metalCoarseScale must be in (0,2]");
+    if (!(c.metalRelaxation > 0 && c.metalRelaxation < 2))
+        throw std::runtime_error(d.path() + ": metalRelaxation must be in (0,2)");
     if (c.nVcycles < 1) throw std::runtime_error(d.path() + ": nVcycles must be at least 1");
     d.readIfPresent("krylovAcceleration", c.krylovAcceleration);
     if (const char* env = std::getenv("VELA_KRYLOV_ACCELERATION"); env && *env) {

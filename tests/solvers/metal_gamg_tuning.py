@@ -13,7 +13,6 @@ from metal_sustained import parse, write_csv
 
 def solve(root, long):
     template, env = prepare(root, 1000, 100 if long else 3)
-    configure(template, 'GAMG', 'DILU', True, True)
     path = template/'system/controlDict'
     end = '0.000100' if long else '0.000003'
     cfg = re.sub(r'endTime [\d.]+; deltaT [\d.]+;', 'endTime '+end+'; deltaT 0.000001;', path.read_text())
@@ -30,7 +29,7 @@ def solve(root, long):
         env.pop('VELA_METAL_GAMG_CSR', None)
         if csr:
             env['VELA_METAL_GAMG_CSR'] = '1'
-        env['VELA_METAL_GAMG_OMEGA'] = omega
+        configure(template, 'GAMG', 'DILU', True, True, f'metalSmoother GaussSeidel; metalRelaxation {omega}; ')
         log = root/('full.log' if long else f'run{i}.log')
         with log.open('w') as stream:
             subprocess.run(['/usr/bin/time', '-l', './vela', '-case', template], env=env,

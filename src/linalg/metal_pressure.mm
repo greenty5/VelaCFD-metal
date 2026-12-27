@@ -1,5 +1,6 @@
 #include "vela/linalg/metal_pressure.hpp"
 #include "metal_cycle.hpp"
+#include "vela/core/exec.hpp"
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
 #include <algorithm>
@@ -94,8 +95,9 @@ kernel void pcg(device const int* offsets [[buffer(0)]],
 }
 // Each dispatch is a global synchronization boundary. Each vector stage
 // produces one pair of partial sums per group, consumed by one reduction.
+// target: squared residual reduction of this correction.
 struct State {
-    float initial, rho, alpha, beta, omega;
+    float initial, rho, alpha, beta, omega, target;
     int steps;
 };
 // Reduce both inner products together. Only lane zero of the first SIMD
@@ -156,7 +158,7 @@ kernel void distributed(device const int* offsets [[buffer(0)]],
         } else if (stage == 3) {
             if (a > 0) state.alpha = state.rho/a;
             else state.steps = -1;
-        } else if (a <= state.initial*1e-4f) {
+        } else if (a <= state.initial*state.target) {
             state.steps = args.z;
         } else {
             state.beta = b/state.rho;
@@ -246,15 +248,17 @@ struct Context {
     enum class Precon { Diagonal, Incomplete, GAMG };
 
     int dispatchMulti(int n, int limit, Mode mode = Pressure, int colors = 0,
-                      Precon precon = Precon::Diagonal, int cycles = 1, bool factor = false) {
+                      Precon precon = Precon::Diagonal, int cycles = 1, bool factor = false,
+                      double reduction = 1e-2) {
         const bool external = precon != Precon::Diagonal;
         const int groups = (n-1)/256+1;
         struct State {
-            float initial, rho, alpha, beta, omega;
+            float initial, rho, alpha, beta, omega, target;
             int steps;
         };
         auto state = reserve<State>(6, 1);
         *state = {};
+        state->target = reduction*reduction;
         for (int i = 8; i <= 10; ++i) reserve<float>(i, n);
         reserve<float>(11, 2*groups);
         reserve<float>(17, external ? n : 1);
@@ -468,13 +472,16 @@ SolverPerformance MetalLinearSolver::solve(const LduMatrix& A, Span<scalar> x, S
         auto rhs = gpu.reserve<float>(4, n);
         auto delta = gpu.reserve<float>(5, n);
         const double sign = m.diag[0] > 0 ? 1 : -1;
-        std::copy_n(m.addr.rowOffsets, n+1, offsets);
-        std::copy_n(m.addr.rowCols, entries, cols);
-        for (int i = 0; i < n; ++i) {
+        parallel_for(n+1, [=](label i) { offsets[i] = m.addr.rowOffsets[i]; });
+        parallel_for(entries, [=](label j) {
+            cols[j] = m.addr.rowCols[j];
+            values[j] = sign*m.rowValues[j];
+        });
+        const label invalid = parallel_sum<label>(n, [=](label i) {
             diag[i] = sign*m.diag[i];
-            if (!(diag[i] > 0) || !std::isfinite(diag[i])) throw std::runtime_error("Invalid Metal matrix diagonal");
-        }
-        for (int j = 0; j < entries; ++j) values[j] = sign*m.rowValues[j];
+            return label(!(diag[i] > 0) || !std::isfinite(diag[i]));
+        });
+        if (invalid) throw std::runtime_error("Invalid Metal matrix diagonal");
 
         int colors = 0;
         if (smooth || ilu) {
@@ -486,10 +493,11 @@ SolverPerformance MetalLinearSolver::solve(const LduMatrix& A, Span<scalar> x, S
             if (m.addr.rowWeights || A.addressing().hasInterfaces())
                 throw std::invalid_argument("Metal transpose and incomplete factors require unweighted local LDU");
             auto transpose = gpu.reserve<float>(15, entries);
-            for (int j = 0; j < entries; ++j)
-                transpose[j] = sign*m.offDiag(~m.addr.rowEntries[j]);
+            parallel_for(entries, [=](label j) { transpose[j] = sign*m.offDiag(~m.addr.rowEntries[j]); });
         }
         Array<scalar> ax(n), tmp(n);
+        scalar *axData = ax.data(), *res = tmp.data(), *solution = x.data();
+        const scalar* source = b.data();
         if (metalPressureStats && stats.validateSpmv) {
             // A nonconstant probe also exercises the first system, whose x is zero.
             for (int i = 0; i < n; ++i) {
@@ -528,20 +536,29 @@ SolverPerformance MetalLinearSolver::solve(const LduMatrix& A, Span<scalar> x, S
             if (!gamg_) gamg_ = GAMGHierarchy::shared(controls);
             GAMGHierarchy::acquire(gamg_, A.addressing());
             gamg_->update(A);
-            gpu.cycle.setup(gpu.device, *gamg_, sign, gpu.buffers[0], gpu.buffers[1],
+            gpu.cycle.setup(gpu.device, *gamg_, controls, sign, gpu.buffers[0], gpu.buffers[1],
                             gpu.buffers[2], gpu.buffers[3], !stats.unfused);
             stats.levels = gamg_->nLevels();
             stats.regularRows = gpu.cycle.regularRows();
             if (profile) std::printf("MetalGAMG regularRows=%d\n", stats.regularRows);
         }
+        // Constant vector and its energy. Closed domains fix the pressure level
+        // in one cell only, a nearly singular mode that FP32 restarts resolve
+        // slowly.
+        Array<scalar> rowSum(gamg ? n : 0);
+        double energy = 0;
+        if (gamg) {
+            parallel_for(n, [=](label i) { res[i] = 1; });
+            A.Amul(rowSum.span(), tmp.cspan());
+            const scalar* row = rowSum.data();
+            energy = parallel_sum<scalar>(n, [=](label i) { return row[i]; });
+        }
         int stalled = 0;
         for (int outer = 0; ; ++outer) {
-            double sum = 0;
-            for (int i = 0; i < n; ++i) {
-                const double r = b[i] - ax.data()[i];
-                sum += std::abs(r);
-                tmp.data()[i] = r;
-            }
+            double sum = parallel_sum<scalar>(n, [=](label i) {
+                res[i] = source[i] - axData[i];
+                return std::abs(res[i]);
+            });
             const double previous = perf.finalResidual;
             perf.finalResidual = sum/nf;
             if (!std::isfinite(perf.finalResidual)) throw std::runtime_error("Nonfinite Metal residual");
@@ -565,18 +582,35 @@ SolverPerformance MetalLinearSolver::solve(const LduMatrix& A, Span<scalar> x, S
                 throw std::runtime_error(std::string("Metal refinement: ") + reason +
                                          " after " + std::to_string(outer) + " corrections: " + perf.str(12));
             }
+            if (gamg && energy*sign > 0) {
+                // Remove the constant part of the error exactly.
+                const double shift = parallel_sum<scalar>(n, [=](label i) { return res[i]; })/energy;
+                const scalar* row = rowSum.data();
+                sum = parallel_sum<scalar>(n, [=](label i) {
+                    solution[i] += shift;
+                    res[i] -= shift*row[i];
+                    return std::abs(res[i]);
+                });
+            }
             // Scale before casting so late corrections do not underflow in r.r.
             if (!(sum > 0)) throw std::runtime_error("Zero residual with unmet tolerance");
-            for (int i = 0; i < n; ++i) rhs[i] = sign*tmp.data()[i]/sum;
+            parallel_for(n, [=](label i) { rhs[i] = sign*res[i]/sum; });
+            // Do not solve past the requested residual. The margin covers the
+            // different norms (L2 in the correction, L1 outside). Far from it,
+            // restarting after two digits costs least in FP32.
+            const double need = 0.5*std::max<double>(controls.tolerance, controls.relTol*perf.initialResidual)/
+                                perf.finalResidual;
+            const double least = mode == Context::Pressure ? 1e-2 : 1e-3;
+            const double reduction = need < least ? 1e-2 : need;
             int steps;
-            if (mode == Context::Pressure && !gamg && !ilu) steps = gpu.dispatch(n, limit);
-            else steps = gpu.dispatchMulti(n, limit, mode, colors, precon, controls.nVcycles, outer == 0);
+            if (mode == Context::Pressure && !gamg && !ilu && n <= smallGrid) steps = gpu.dispatch(n, limit);
+            else steps = gpu.dispatchMulti(n, limit, mode, colors, precon, controls.nVcycles, outer == 0, reduction);
             if (!outer) ++stats.gpuSystems;
             stats.peakInner = std::max(stats.peakInner, steps);
             ++stats.corrections;
             stats.iterations += steps;
             perf.nIterations += steps;
-            for (int i = 0; i < n; ++i) x[i] += sum*delta[i];
+            parallel_for(n, [=](label i) { solution[i] += sum*delta[i]; });
             A.Amul(ax.span(), x);
         }
     }

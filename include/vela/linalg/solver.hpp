@@ -64,6 +64,13 @@ struct SolverControls {
     bool mixedPrecision = false;
     // GAMG as a preconditioner: V-cycles per application (OpenFOAM default 2).
     label nVcycles = 2;
+    // VelaCFD extensions for "solver MetalPCG; preconditioner GAMG":
+    // Chebyshev smooths without colours on every other level and scales the
+    // coarse correction by metalCoarseScale. GaussSeidel smooths every level
+    // colour by colour with the relaxation factor metalRelaxation.
+    std::string metalSmoother = "Chebyshev";
+    scalar metalCoarseScale = 1.5;
+    scalar metalRelaxation = 1;
     // VelaCFD extension (opt-in): run "solver GAMG" on symmetric matrices as
     // PCG preconditioned by GAMG. Fewer V-cycles per solve; the answer meets
     // the same tolerances but differs from OpenFOAM's iteration path.

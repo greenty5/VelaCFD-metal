@@ -10,7 +10,8 @@
 using namespace vela;
 using namespace vela::linalg;
 
-void checkSolver(const std::string& method, const char* option, int cycles = 1) {
+void checkSolver(const std::string& method, const char* option, int cycles = 1,
+                 const std::string& smoother = "Chebyshev", double relaxation = 1) {
     SolverControls c;
     const bool pressure = method == "MetalPCG";
     c.solver = method;
@@ -21,6 +22,10 @@ void checkSolver(const std::string& method, const char* option, int cycles = 1) 
         c.preconditioner = option;
     }
     c.nVcycles = cycles;
+    c.metalSmoother = smoother;
+    c.metalRelaxation = relaxation;
+    // Only the coloured sweeps have a variant with separate dispatches.
+    const bool fusable = c.preconditioner != "GAMG" || smoother == "GaussSeidel";
     c.tolerance = 1e-10;
     c.relTol = 0;
     auto solver = makeSolver(c);
@@ -63,8 +68,8 @@ void checkSolver(const std::string& method, const char* option, int cycles = 1) 
             CHECK(previous.converged);
             CHECK(baseline.regularRows == 0);
             CHECK(stats.iterations == baseline.iterations);
-            CHECK(stats.dispatches < baseline.dispatches);
-            CHECK(stats.preconditionerDispatches < baseline.preconditionerDispatches);
+            CHECK(!fusable || stats.dispatches < baseline.dispatches);
+            CHECK(!fusable || stats.preconditionerDispatches < baseline.preconditionerDispatches);
             CHECK(x.toHost() == reference.toHost());
         }
         auto ax = host.mul(x.toHost());
@@ -84,6 +89,8 @@ int main() {
     checkSolver("MetalPCG", "diagonal");
     checkSolver("MetalPCG", "GAMG");
     checkSolver("MetalPCG", "GAMG", 2);
+    checkSolver("MetalPCG", "GAMG", 1, "GaussSeidel");
+    checkSolver("MetalPCG", "GAMG", 2, "GaussSeidel", 1.75);
     checkSolver("MetalPCG", "DIC");
     checkSolver("MetalPBiCGStab", "DILU");
     checkSolver("MetalPBiCG", "DILU");

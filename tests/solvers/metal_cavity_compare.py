@@ -50,11 +50,11 @@ def inspect_log(case, steps, gpu_u, gpu_p):
 metrics = ['max_U_residual', 'max_p_residual', 'max_local', 'max_abs_global', 'max_abs_cumulative']
 
 
-def configure(case, p, u, gp, gu):
+def configure(case, p, u, gp, gu, options=''):
     fp = case/'system/fvSolution'
     def solver(method, pre, gpu):
         return 'solver ' + ('Metal' if gpu else '') + method + '; preconditioner ' + pre + '; nVcycles 1; '
-    data = re.sub(r'solver [^{}]+?(?=tolerance)', lambda m: solver('PCG', p, gp)
+    data = re.sub(r'solver [^{}]+?(?=tolerance)', lambda m: solver('PCG', p, gp) + (options if gp else '')
                   if 'PCG' in m[0] else solver('PBiCGStab', u, gu), fp.read_text())
     fp.write_text(data)
 

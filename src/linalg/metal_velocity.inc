@@ -62,7 +62,7 @@ kernel void velocity(device const int* offsets [[buffer(0)]],
             else state.omega = sum.x/sum.y;
         // Restart BiCG from the true FP64 residual before long FP32
         // recurrences lose biorthogonality. The host checks convergence.
-        } else if (sum.x <= state.initial*1e-4f || (bicg && args.z == 48)) {
+        } else if (sum.x <= state.initial*state.target || (bicg && args.z == 48)) {
             state.steps = args.z;
         } else if (stage == 9 || (bicg && stage == 5)) {
             if (state.rho == 0 || sum.y == 0) state.steps = -1;

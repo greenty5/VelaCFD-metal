@@ -41,7 +41,7 @@ def run(root, side, steps, repeats):
             cases[mode] = case
             shutil.copytree(base, case)
             gp, gu = mode != 'cpu', mode in ('unfused', 'fused')
-            configure(case, 'GAMG', 'DILU', gp, gu)
+            configure(case, 'GAMG', 'DILU', gp, gu, 'metalSmoother GaussSeidel; ')
             env.pop('VELA_METAL_UNFUSED', None)
             if mode == 'unfused':
                 env['VELA_METAL_UNFUSED'] = '1'
