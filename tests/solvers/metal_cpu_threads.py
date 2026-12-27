@@ -1,0 +1,90 @@
+"""Compare Metal with single- and multi-threaded CPU solves on the lid-driven cavity.
+Run from a build with both OpenMP and Metal:
+python3 -B ../../tests/solvers/metal_cpu_threads.py FRESH_DIR SIDE STEPS REPEATS MODE... > results.csv
+MODE is cpu:THREADS (GAMG-PCG and DILU-PBiCGStab), gamg:THREADS (GAMG and symGaussSeidel) or
+metal:THREADS:OMEGA (host threads, GAMG relaxation). The first MODE is the reference for the field differences.
+The time step keeps nu*dt/h^2 = 10: two pressure corrections diverge at 30 and above on 1000 x 1000 cells.
+"""
+import csv
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import sys
+import time
+
+from metal_cavity_compare import configure, prepare, read
+
+
+def norm_difference(reference, case, name):
+    a, b = [read(max((d for d in c.iterdir() if re.fullmatch(r'[\d.e-]+', d.name) and d.name != '0'),
+                     key=lambda d: float(d.name))/name) for c in (reference, case)]
+    x, y = (a[0], b[0]) if name == 'p' else (0., 0.)
+    return (sum(((u-x)-(v-y))**2 for u, v in zip(a, b))/sum((u-x)**2 for u in a))**0.5
+
+
+def setup(root, side, steps):
+    template, env = prepare(root, side, steps)
+    dt = 10*(0.1/side)**2/0.01
+    control = template/'system/controlDict'
+    control.write_text(re.sub(r'endTime [\d.]+; deltaT [\d.]+;', f'endTime {dt*steps:.12g}; deltaT {dt:.12g};',
+                              control.read_text()))
+    return template, env
+
+
+def solve(template, env, case, mode, steps):
+    kind, threads, *omega = mode.split(':')
+    shutil.copytree(template, case)
+    env = dict(env, OMP_NUM_THREADS=threads)
+    if kind == 'metal':
+        env.update(VELA_METAL_PROFILE='1', VELA_METAL_GAMG_OMEGA=omega[0])
+    configure(case, 'GAMG', 'DILU', kind == 'metal', kind == 'metal')
+    if kind == 'gamg':
+        path = case/'system/fvSolution'
+        text = path.read_text().replace('solver PCG; preconditioner GAMG; nVcycles 1;', 'solver GAMG; smoother GaussSeidel;')
+        path.write_text(text.replace('solver PBiCGStab; preconditioner DILU; nVcycles 1;',
+                                     'solver smoothSolver; smoother symGaussSeidel;'))
+    log = case.with_name(case.name+'.log')
+    with log.open('w') as stream:
+        start = time.perf_counter()
+        subprocess.run(['./vela', '-case', case], env=env, stdout=stream, stderr=subprocess.STDOUT, check=True)
+        wall = time.perf_counter()-start
+    text = log.read_text()
+    solves = re.findall(r'Solving for (\w+), .*?Final residual = ([^,]+), No Iterations (\d+)', text)
+    if len(solves) != 4*steps or '\nEnd\n' not in text or not all(0 <= float(s[1]) <= 1e-9 for s in solves):
+        raise ValueError(log)
+    row = dict(wall_s=wall, loop_s=float(re.search(r'time steps? ([\d.]+) s', text)[1]),
+               p_iterations=sum(int(s[2]) for s in solves if s[0] == 'p'),
+               U_iterations=sum(int(s[2]) for s in solves if s[0] != 'p'),
+               max_residual=max(float(s[1]) for s in solves),
+               Co_max=max(map(float, re.findall(r'Courant Number mean: \S+ max: (\S+)', text))))
+    for field, method in [('p', 'GAMGMetalPCG'), ('U', 'DILUMetalPBiCGStab')]:
+        row[field+'_gpu_s'] = sum(map(float, re.findall(r'^MetalProfile '+method+r' .*?gpu_s=(\S+)', text, re.M)))
+    return row
+
+
+def main(root, side, steps, repeats, modes):
+    template, env = setup(root, side, steps)
+    out = None
+    for trial in range(repeats):
+        k = trial % len(modes)
+        rows = {}
+        for mode in modes[k:] + modes[:k]:
+            case = root/f"{mode.replace(':', '_')}_{trial}"
+            rows[mode] = dict(cells=side**2, steps=steps, trial=trial, mode=mode, **solve(template, env, case, mode, steps))
+            if trial:
+                shutil.rmtree(case)  # Repeats are deterministic; keep the logs and the first fields.
+        for mode in modes:
+            for name in ('U', 'p'):
+                rows[mode][name+'_rel_L2'] = '' if trial else norm_difference(
+                    root/f"{modes[0].replace(':', '_')}_0", root/f"{mode.replace(':', '_')}_0", name)
+            if out is None:
+                out = csv.DictWriter(sys.stdout, fieldnames=rows[mode].keys())
+                out.writeheader()
+            out.writerow(rows[mode])
+        sys.stdout.flush()
+
+
+if __name__ == '__main__':
+    main(Path(sys.argv[1]).resolve(), *map(int, sys.argv[2:5]), sys.argv[5:])
