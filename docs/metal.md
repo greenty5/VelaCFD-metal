@@ -1,0 +1,139 @@
+# Metal linear solvers on macOS
+
+Experimental. On Apple Silicon Macs, the linear systems for pressure and velocity can be solved on the GPU with Metal.
+Everything else (discretisation, matrix assembly, boundary conditions, output) runs on the CPU backend. This page covers
+what is supported, how to build and select the solvers, and what was measured.
+
+## Supported cases
+
+- macOS on Apple Silicon, in a double-precision CPU build without CUDA or MPI.
+- Fixed, single-region meshes. Hexahedral, skewed and snappyHexMesh meshes were tested.
+- The scalar pressure `p` and the velocity `U` solved component by component. Other fields, such as `p_rgh`, `k` or
+  `epsilon`, keep their usual CPU solvers.
+
+Coupled patches (`cyclic`, `cyclicAMI`, processor), overset meshes, coupled velocity solves and `minIter` are not
+supported. The run then stops with an error, as it does when a solve fails to converge. There is no automatic fallback
+to the CPU: change the entry in `fvSolution` instead.
+
+Turbulent cases, moving meshes and long transient runs have not been validated with these solvers.
+
+## Building
+
+Install Apple's Command Line Tools, CMake 3.24 or newer, and `libomp` (`brew install libomp`). Without `libomp` the CPU
+part runs on one thread.
+
+```bash
+cmake -S . -B build-metal -DCMAKE_BUILD_TYPE=Release -DVELA_ENABLE_CUDA=OFF -DVELA_ENABLE_MPI=OFF \
+  -DVELA_ENABLE_METAL_LINALG=ON -DOpenMP_ROOT="$(brew --prefix libomp)"
+cmake --build build-metal -j --target vela_cli test_linear_solvers test_incompressible test_metal_pcg test_metal_cavity
+OMP_NUM_THREADS=1 ctest --test-dir build-metal --output-on-failure \
+  -R '^test_(linear_solvers|incompressible|metal_pcg|metal_cavity|metal_channel)$'
+```
+
+The shaders are compiled when the first Metal solve starts, so Xcode is not needed.
+
+A few test data files of the full suite differ only in letter case. On a case-insensitive volume, the macOS default, they
+overwrite each other: Git shows four files as modified, and the tests that read them can fail.
+
+## Selecting the solvers
+
+Set them in `system/fvSolution`. This is the recommended choice:
+
+```
+solvers
+{
+    p
+    {
+        solver          MetalPCG;
+        preconditioner  GAMG;
+        nVcycles        1;
+        tolerance       1e-8;
+        relTol          0.01;
+        maxIter         20000;
+    }
+    pFinal { $p; relTol 0; }
+
+    U
+    {
+        solver          MetalPBiCGStab;
+        preconditioner  DILU;
+        tolerance       1e-8;
+        relTol          0.1;
+        maxIter         20000;
+    }
+    UFinal { $U; relTol 0; }
+}
+```
+
+```bash
+OMP_NUM_THREADS=5 build-metal/vela -case path/to/case
+```
+
+Use one thread for meshes of a few thousand cells. For larger ones, start with the number of performance cores.
+
+| Solver | Field | `preconditioner` |
+|---|---|---|
+| `MetalPCG` | `p` | `GAMG` (recommended), `DIC`, `diagonal` |
+| `MetalPBiCGStab` | `U` | `DILU` (recommended), `diagonal` |
+| `MetalPBiCG` | `U` | `DILU`, `diagonal` |
+| `MetalSmoothSolver` | `U` | none; `smoother` is `GaussSeidel` or `symGaussSeidel`, `nSweeps` is 1 |
+
+`metalCoarseScale` (default 1.5, range 0 to 2) in the `p` entry scales the coarse-grid corrections of the GAMG
+preconditioner. Values from 1.35 to 1.65 performed alike in the cases below. The sweep and smoother entries of GAMG do
+not apply to the Metal cycle.
+
+Set `VELA_METAL_PROFILE=1` to print the iterations, dispatches and GPU time of every solve.
+
+## Accuracy
+
+Metal has no double precision. The solvers therefore use iterative refinement: the GPU solves for a correction in single
+precision, and the CPU adds it to the solution and recomputes the residual in double precision. Convergence is decided
+on that residual with OpenFOAM's normalisation, so `tolerance` and `relTol` keep their meaning.
+
+With every system solved to 1e-9, the final fields of three cases (110k to 365k cells) differed from the CPU solvers'
+by at most 7.4e-9 (U) and 1.9e-8 (p) in relative L2 norm. With looser tolerances, unconverged intermediate fields differ
+more, as they do between any two linear solvers.
+
+## Performance
+
+Wall time in seconds, including start-up and output. Median of three runs on one Apple M5 Pro (5 performance and 10
+efficiency cores, 16 GPU cores, 24 GB) in December 2026. The CPU column is the faster of 5 and 8 threads (5 for the
+cavity), with GAMG-preconditioned PCG and DILU-preconditioned PBiCGStab. Metal used 5 CPU threads. All flows are laminar.
+
+| Case | Cells | CPU | Metal | Time saved |
+|---|---:|---:|---:|---:|
+| Backward-facing step (refined pitzDaily), 30 SIMPLEC iterations | 110,025 | 1.41 | 0.79 | 44% |
+| | 990,225 | 15.31 | 5.36 | 65% |
+| Cubic cavity skewed by 35 degrees, 20 PIMPLE steps | 262,144 | 4.81 | 2.22 | 54% |
+| | 1,000,000 | 19.29 | 8.97 | 53% |
+| Duct with a sphere and a cylinder (snappyHexMesh), 30 SIMPLEC iterations | 365,141 | 5.34 | 2.87 | 46% |
+| | 917,764 | 12.13 | 7.04 | 42% |
+| 2D cavity, 50 PIMPLE steps | 99,856 | 10.73 | 2.36 | 78% |
+| 2D cavity, 20 PIMPLE steps | 1,000,000 | 51.36 | 9.59 | 81% |
+
+The cavity was solved to 1e-9 with `relTol 0`, the other cases to 1e-8 with `relTol` 0.01 (p) and 0.1 (U). The gain
+depends on how much of the run is spent in the linear solvers, so expect less with loose tolerances, and none on small
+meshes: a 4,096-cell cavity ran faster on the CPU.
+
+These are short runs on one machine. Measure your own case before relying on them. To repeat the comparison:
+
+```bash
+cd build-metal
+python3 -B ../tests/solvers/metal_mesh_suite.py make CASES_DIR OPENFOAM_IMAGE      # meshes, needs Docker
+python3 -B ../tests/solvers/metal_mesh_suite.py run CASES_DIR RUN_DIR 3 step1m,skew1m,snappy1m cpu:5 cpu:8 metal:5
+python3 -B ../tests/solvers/metal_cpu_threads.py CAVITY_DIR 1000 20 3 cpu:5 metal:5
+```
+
+## Implementation
+
+| File | Contents |
+|---|---|
+| `src/linalg/metal_solver.mm` | Iterative refinement, Krylov loops, PCG kernels |
+| `src/linalg/metal_velocity.inc` | BiCGStab, BiCG and Gauss-Seidel kernels |
+| `src/linalg/metal_preconditioners.inc` | DIC/DILU and multigrid kernels |
+| `src/linalg/metal_cycle.hpp` | Multigrid setup and V-cycle |
+
+The GAMG preconditioner reuses the CPU hierarchy. It keeps every other level, about 4x coarsening, and smooths with two
+steps of an optimal fourth-kind Chebyshev polynomial (Lottes, 2022) before and after each coarse correction. Unlike
+Gauss-Seidel this needs no cell colouring, so each step is one dispatch on any mesh. Before each correction, the constant
+part of the error is removed in double precision, because it converges slowly in closed domains.

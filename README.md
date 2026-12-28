@@ -1,4 +1,14 @@
-# VelaCFD
+# VelaCFD with Metal solvers for macOS
+
+> **Unofficial, modified version of [VelaCFD](https://github.com/OmarZaki96/VelaCFD) by OmarZaki96**, not affiliated
+> with or endorsed by the original project. It adds experimental Metal linear solvers for pressure and velocity on
+> Apple Silicon Macs, and fixes coded boundary conditions on case-insensitive macOS volumes. In eight short laminar
+> test cases on an Apple M5 Pro, runs took 42-81% less time than the fastest multi-threaded CPU run. See
+> **[docs/metal.md](docs/metal.md)** for building, limitations and measurements.
+>
+> **Noncommercial use only**, under the original [PolyForm Noncommercial License 1.0.0](LICENSE.md). Report problems
+> with the Metal solvers here, not to the original project. Apart from one build
+> option, the rest of this page is the original README.
 
 [![CI](https://github.com/OmarZaki96/VelaCFD/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/OmarZaki96/VelaCFD/actions/workflows/ci.yml)
 [![License: PolyForm Noncommercial 1.0.0](https://img.shields.io/badge/license-PolyForm%20Noncommercial%201.0.0-blue)](LICENSE.md)
@@ -100,6 +110,7 @@ Options:
 
 | Option | Default | Meaning |
 |---|---|---|
+| `VELA_ENABLE_METAL_LINALG` | `OFF` | Experimental Metal linear solvers on macOS ([docs/metal.md](docs/metal.md)) |
 | `VELA_ENABLE_CUDA` | `ON` | CUDA backend; `OFF` builds the OpenMP CPU reference backend |
 | `CMAKE_CUDA_ARCHITECTURES` | `80;86;89;90` | GPU architectures to compile for |
 | `VELA_SINGLE_PRECISION` | `OFF` | Use `float` instead of `double` |
