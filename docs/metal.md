@@ -1,19 +1,28 @@
 # Metal linear solvers on macOS
 
+This page and the Metal solvers belong to an unofficial fork. They are not part of the original VelaCFD.
+
 Experimental. On Apple Silicon Macs, the linear systems for pressure and velocity can be solved on the GPU with Metal.
 Everything else (discretisation, matrix assembly, boundary conditions, output) runs on the CPU backend. This page covers
 what is supported, how to build and select the solvers, and what was measured.
 
 ## Supported cases
 
-- macOS on Apple Silicon, in a double-precision CPU build without CUDA or MPI.
+- macOS 15 or newer on Apple Silicon, in a double-precision CPU build without CUDA or MPI. Only macOS 27 on an M5 Pro
+  was tested.
 - Fixed, single-region meshes. Hexahedral, skewed and snappyHexMesh meshes were tested.
 - The scalar pressure `p` and the velocity `U` solved component by component. Other fields, such as `p_rgh`, `k` or
   `epsilon`, keep their usual CPU solvers.
 
 Coupled patches (`cyclic`, `cyclicAMI`, processor), overset meshes, coupled velocity solves and `minIter` are not
-supported. The run then stops with an error, as it does when a solve fails to converge. There is no automatic fallback
-to the CPU: change the entry in `fvSolution` instead.
+supported. The run then stops with an error. There is no automatic fallback to the CPU: change the entry in
+`fvSolution` instead.
+
+A solve that reaches `maxIter` returns unconverged and the run continues, as with the CPU solvers. The run stops when
+the single-precision corrections can no longer lower the double-precision residual: a breakdown of the Krylov method,
+two corrections in a row that reach their own target and lower the residual by less than 10%, or 16 such corrections.
+One correction runs at most 5000 iterations before the residual is recomputed in double precision, and `MetalPBiCG`
+restarts every 48.
 
 Turbulent cases, moving meshes and long transient runs have not been validated with these solvers.
 
@@ -69,7 +78,8 @@ solvers
 OMP_NUM_THREADS=5 build-metal/vela -case path/to/case
 ```
 
-Use one thread for meshes of a few thousand cells. For larger ones, start with the number of performance cores.
+Use one thread for meshes of a few thousand cells. For larger ones, start with the number of cores in the fastest
+class, `sysctl -n hw.perflevel0.physicalcpu`: 5 on the M5 Pro, where 10 threads were slower than 5.
 
 | Solver | Field | `preconditioner` |
 |---|---|---|
@@ -78,9 +88,9 @@ Use one thread for meshes of a few thousand cells. For larger ones, start with t
 | `MetalPBiCG` | `U` | `DILU`, `diagonal` |
 | `MetalSmoothSolver` | `U` | none; `smoother` is `GaussSeidel` or `symGaussSeidel`, `nSweeps` is 1 |
 
-`metalCoarseScale` (default 1.5, range 0 to 2) in the `p` entry scales the coarse-grid corrections of the GAMG
-preconditioner. Values from 1.35 to 1.65 performed alike in the cases below. The sweep and smoother entries of GAMG do
-not apply to the Metal cycle.
+`metalCoarseScale` (default 1.5, greater than 0 and at most 2) in the `p` entry scales the coarse-grid corrections of
+the GAMG preconditioner. In single runs during development, values from 1.35 to 1.65 gave times within about 7% of each
+other on the meshes below. The sweep and smoother entries of GAMG do not apply to the Metal cycle.
 
 Set `VELA_METAL_PROFILE=1` to print the iterations, dispatches and GPU time of every solve.
 
@@ -96,65 +106,55 @@ more, as they do between any two linear solvers.
 
 ## Performance
 
-### Against VelaCFD's CPU backend
+Wall time in seconds, including start-up and output, on one Apple M5 Pro (5 super and 10 performance cores, 16 GPU cores,
+24 GB, macOS 27.3) in December 2026. Median of three runs, one at a time, with the programs alternating. Each column is
+the fastest configuration measured. All flows are laminar.
 
-Wall time in seconds, including start-up and output. Median of three runs on one Apple M5 Pro (5 performance and 10
-efficiency cores, 16 GPU cores, 24 GB) in December 2026. The CPU column is the faster of 5 and 8 threads (5 for the
-cavity), with GAMG-preconditioned PCG and DILU-preconditioned PBiCGStab. Metal used 5 CPU threads. All flows are laminar.
+| Case | Cells | VelaCFD CPU | OpenFOAM MPI | Metal | Time saved over CPU | Against OpenFOAM |
+|---|---:|---:|---:|---:|---:|---|
+| Backward-facing step (refined pitzDaily), 30 SIMPLEC iterations | 110,025 | 1.25 | 0.66 | 0.81 | 36% | OpenFOAM 1.2x faster |
+| | 990,225 | 11.13 | 4.74 | 4.98 | 55% | about equal |
+| Cubic cavity skewed by 35 degrees, 20 PIMPLE steps | 262,144 | 3.42 | 2.34 | 2.18 | 36% | about equal |
+| | 1,000,000 | 13.76 | 11.51 | 8.04 | 42% | Metal 1.4x faster |
+| Duct with a sphere and a cylinder (snappyHexMesh), 30 SIMPLEC iterations | 365,141 | 3.62 | 1.77 | 2.67 | 26% | OpenFOAM 1.5x faster |
+| | 917,764 | 7.58 | 4.53 | 6.23 | 18% | OpenFOAM 1.4x faster |
+| 2D cavity solved to 1e-9, 20 PIMPLE steps | 99,856 | 5.52 | - | 1.17 | 79% | not measured |
+| | 1,000,000 | 54.65 | 50.0 | 9.47 | 83% | Metal 5.3x faster |
 
-| Case | Cells | CPU | Metal | Time saved |
-|---|---:|---:|---:|---:|
-| Backward-facing step (refined pitzDaily), 30 SIMPLEC iterations | 110,025 | 1.41 | 0.79 | 44% |
-| | 990,225 | 15.31 | 5.36 | 65% |
-| Cubic cavity skewed by 35 degrees, 20 PIMPLE steps | 262,144 | 4.81 | 2.22 | 54% |
-| | 1,000,000 | 19.29 | 8.97 | 53% |
-| Duct with a sphere and a cylinder (snappyHexMesh), 30 SIMPLEC iterations | 365,141 | 5.34 | 2.87 | 46% |
-| | 917,764 | 12.13 | 7.04 | 42% |
-| 2D cavity, 50 PIMPLE steps | 99,856 | 10.73 | 2.36 | 78% |
-| 2D cavity, 20 PIMPLE steps | 1,000,000 | 51.36 | 9.59 | 81% |
+- **Tolerances.** The 2D cavity was solved to 1e-9 with `relTol 0`. The others were solved to 1e-8 with `relTol` 0.01 (p)
+  and 0.1 (U), and 0 in the final corrector of each PIMPLE step. The programs used the same meshes, schemes, tolerances
+  and step counts, but different linear solvers, so their iteration counts differ.
+- **VelaCFD CPU** is the faster of 5 and 8 threads, with `GAMG` for p and DILU-preconditioned PBiCGStab for U. On the 2D
+  cavity, GAMG-preconditioned PCG was faster and is shown, at 5 threads.
+- **OpenFOAM** is v2606 in Docker's Linux virtual machine, which had all 15 cores, on 12 ranks: the fastest of four
+  configurations, two with GAMG and two with GAMG-preconditioned PCG for p. On the 2D cavity, nine configurations on 5 to
+  12 ranks were tried once and the two fastest repeated. A native macOS build was not measured and may be faster. The times exclude
+  `decomposePar`.
+- **Metal** is the faster of 5 and 8 CPU threads, with the entries recommended above.
+- **Spread.** OpenFOAM's iteration counts changed from run to run for the same input. Its 2D cavity runs took 39 to
+  54 s, so that ratio lies between 3.9 and 5.7. On the skewed cavity with 1,000,000 cells it lies between 1.3 and 1.6.
+  GAMG-preconditioned PCG did not converge in OpenFOAM on the 2D cavity.
 
-The cavity was solved to 1e-9 with `relTol 0`, the other cases to 1e-8 with `relTol` 0.01 (p) and 0.1 (U). The gain
-depends on how much of the run is spent in the linear solvers, so expect less with loose tolerances, and none on small
-meshes: a 4,096-cell cavity ran faster on the CPU.
+Metal gains most when the pressure solve dominates: closed domains and tight tolerances. The GPU was busy for 60% of the
+run on the large 2D cavity, but only for 23% to 39% on the six other meshes. The rest is CPU work such as discretisation,
+matrix assembly, multigrid setup and double-precision residuals, which more GPU speed cannot shorten. Expect no gain on
+small meshes: in an earlier version, a 4,096-cell cavity ran faster on the CPU.
 
-### Against OpenFOAM with MPI
-
-VelaCFD's CPU backend stops scaling at about 5 threads, so it is not the fastest way to use a Mac's CPU. This table
-compares with OpenFOAM v2606 on 12 MPI ranks, the fastest count tried in most cases, with the same meshes, schemes,
-tolerances and step counts. Median of three runs, alternating with the Metal runs. Each column is the best configuration
-measured: for OpenFOAM two of GAMG, GAMG-preconditioned PCG and their smoothers, for Metal 5 or 8 CPU threads.
-
-| Case | Cells | OpenFOAM, 12 ranks | Metal | Faster |
-|---|---:|---:|---:|---|
-| Backward-facing step | 110,025 | 0.61 | 0.81 | OpenFOAM, 1.3x |
-| | 990,225 | 4.19 | 5.02 | OpenFOAM, 1.2x |
-| Skewed cavity | 262,144 | 2.39 | 2.23 | Metal, 1.1x |
-| | 1,000,000 | 13.20 | 8.07 | Metal, 1.6x |
-| snappyHexMesh duct | 365,141 | 1.76 | 2.69 | OpenFOAM, 1.5x |
-| | 917,764 | 4.56 | 6.19 | OpenFOAM, 1.4x |
-| 2D cavity, solved to 1e-9 | 1,000,000 | 77.0 | 9.24 | Metal, 8.3x |
-
-The pattern follows the share of the pressure solve. Metal wins when it dominates: closed domains and tight tolerances.
-With loose tolerances, matrix assembly on VelaCFD's CPU backend takes most of the run, and OpenFOAM's MPI ranks do that
-faster.
-
-- OpenFOAM ran in Docker's Linux virtual machine. A native macOS build was not measured and may be faster.
-- The times exclude `decomposePar` and `reconstructPar`, and include start-up and output.
-- OpenFOAM's cavity runs varied from 45 to 104 s. Its GAMG-preconditioned PCG stalled there, so plain GAMG was used.
-
-With every system solved to 1e-9, the final fields agreed with OpenFOAM's to 3.4e-8 (U) and 6.1e-8 (p) in relative L2
-norm on the 110k to 365k-cell cases.
+With every system solved to 1e-9, the final Metal fields agreed with OpenFOAM's to 1.3e-8 (U) and 2.9e-8 (p) in relative
+L2 norm on the 110k, 262k and 365k-cell cases.
 
 ### Repeating the measurements
 
-These are short runs on one machine. Measure your own case before relying on them.
+These are short runs on one machine. Measure your own case before relying on them. `OPENFOAM_IMAGE` is a Docker image
+with OpenFOAM under `/usr/lib/openfoam` and `python3`.
 
 ```bash
 cd build-metal
-python3 -B ../tests/solvers/metal_mesh_suite.py make CASES_DIR OPENFOAM_IMAGE      # meshes, needs Docker
-python3 -B ../tests/solvers/metal_mesh_suite.py run CASES_DIR RUN_DIR 3 step1m,skew1m,snappy1m cpu:5 cpu:8 metal:5
-python3 -B ../tests/solvers/openfoam_mpi.py CASES_DIR OPENFOAM_IMAGE 3 step1m,snappy1m pcg:12 sym:12 mix:12
-python3 -B ../tests/solvers/metal_cpu_threads.py CAVITY_DIR 1000 20 3 cpu:5 metal:5
+python3 -B ../tests/solvers/metal_mesh_suite.py make CASES_DIR OPENFOAM_IMAGE
+python3 -B ../tests/solvers/metal_mesh_suite.py run CASES_DIR RUN_DIR 3 step1m,skew1m,snappy1m gamg:5 gamg:8 metal:5 metal:8
+python3 -B ../tests/solvers/openfoam_mpi.py CASES_DIR OPENFOAM_IMAGE 3 step1m,skew1m,snappy1m gamg:12 mix:12 pcg:12 sym:12
+python3 -B ../tests/solvers/metal_cpu_threads.py CAVITY_DIR 1000 20 3 cpu:5 gamg:5 metal:5 metal:8
+SUITE_TIGHT=1 python3 -B ../tests/solvers/openfoam_mpi.py CAVITY_DIR OPENFOAM_IMAGE 3 template symmix:12 mix:8
 ```
 
 ## Related work

@@ -5,7 +5,8 @@
 python3 -B openfoam_mpi.py CASES_DIR IMAGE REPEATS CASE[,CASE...] MODE... > results.csv
 IMAGE is a Docker image with OpenFOAM (installed under /usr/lib/openfoam, with python3), or "native" when its
 environment is loaded. MODE is gamg:RANKS (GAMG for p, symGaussSeidel for U), mix:RANKS (GAMG and DILU-PBiCGStab),
-pcg:RANKS (GAMG-PCG and DILU-PBiCGStab, as the Metal suite) or sym:RANKS (as pcg with symmetric smoothing).
+symmix:RANKS (as mix with symmetric smoothing), pcg:RANKS (GAMG-PCG and DILU-PBiCGStab, as the Metal suite) or
+sym:RANKS (as pcg with symmetric smoothing).
 A case without system/algorithm, such as the template of metal_cpu_threads.py, keeps the algorithm of its fvSolution.
 SUITE_TIGHT=1 solves to 1e-9 with relTol 0. SUITE_FIELDS=DIR keeps the final fields and SUITE_LOGS=DIR the solver
 logs. SUITE_TIMEOUT=SECONDS stops a run that takes longer: on closed domains with tight tolerances GAMG-PCG may stall.
@@ -32,13 +33,14 @@ def configure(case, mode, ranks):
     p = 'tolerance 1e-9; relTol 0;' if tight else 'tolerance 1e-8; relTol 0.01;'
     u = 'tolerance 1e-9; relTol 0;' if tight else 'tolerance 1e-8; relTol 0.1;'
     gamg = 'smoother GaussSeidel; nVcycles 1;'
-    if mode == 'sym':
+    if mode in ('sym', 'symmix'):
         gamg = 'smoother symGaussSeidel; nPreSweeps 1; nPostSweeps 1; nVcycles 1;'
     solver = f'PCG; preconditioner {{ preconditioner GAMG; {gamg} {p} }}' if mode in ('pcg', 'sym') else f'GAMG; {gamg}'
     velocity = ('smoothSolver; smoother symGaussSeidel;' if mode == 'gamg' else 'PBiCGStab; preconditioner DILU;')
     algorithm = case/'system/algorithm'
-    algorithm = algorithm.read_text() if algorithm.exists() else (case/'system/fvSolution').read_text().split(
-        '\n}\n', 1)[1]
+    # Without that file, everything after the solvers block.
+    algorithm = algorithm.read_text() if algorithm.exists() else re.split(
+        r'^solvers\s*\{.*?^\}\n', (case/'system/fvSolution').read_text(), maxsplit=1, flags=re.M | re.S)[1]
     (case/'system/fvSolution').write_text(
         HEAD % 'fvSolution' + f'solvers\n{{\n    p {{ solver {solver} {p} maxIter 20000; }}\n'
         f'    pFinal {{ $p; relTol 0; }}\n    U {{ solver {velocity} {u} maxIter 20000; }}\n'
