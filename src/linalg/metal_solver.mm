@@ -1,16 +1,22 @@
-#include "vela/linalg/metal_pressure.hpp"
-#include "metal_cycle.hpp"
-#include "vela/core/exec.hpp"
+// VelaCFD - GPU-native finite-volume CFD
+// SPDX-License-Identifier: LicenseRef-PolyForm-Noncommercial-1.0.0
+#include "vela/linalg/metal_solver.hpp"
+
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
+
 #include <algorithm>
-#include <cmath>
 #include <chrono>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <fstream>
 #include <iomanip>
 #include <stdexcept>
+#include <string>
+
+#include "metal_cycle.hpp"
+#include "vela/core/exec.hpp"
 
 namespace vela::linalg {
 namespace {
@@ -196,9 +202,9 @@ kernel void distributed(device const int* offsets [[buffer(0)]],
     if (t == 0) partial[g] = sum;
 }
 )msl"
-#include "metal_velocity.inc"
 #include "metal_preconditioners.inc"
-;
+#include "metal_velocity.inc"
+    ;
 
 struct Context {
     id<MTLDevice> device = MTLCreateSystemDefaultDevice();
@@ -209,34 +215,32 @@ struct Context {
     id<MTLComputePipelineState> incomplete, multigrid;
     id<MTLBuffer> buffers[20] = {};
     MetalCycle cycle;
-    const bool allowFusion = !std::getenv("VELA_METAL_UNFUSED");
 
     Context() {
         if (!queue) throw std::runtime_error("Metal device or queue unavailable");
         NSError* error = nil;
         auto options = [MTLCompileOptions new];
         options.mathMode = MTLMathModeSafe;
-        auto library = [device newLibraryWithSource:[NSString stringWithUTF8String:source] options:options error:&error];
+        auto library = [device newLibraryWithSource:@(source) options:options error:&error];
         if (!library) throw std::runtime_error(error.localizedDescription.UTF8String);
-        pipeline = [device newComputePipelineStateWithFunction:[library newFunctionWithName:@"pcg"] error:&error];
-        if (!pipeline) throw std::runtime_error(error.localizedDescription.UTF8String);
-        multi = [device newComputePipelineStateWithFunction:[library newFunctionWithName:@"distributed"] error:&error];
-        if (!multi) throw std::runtime_error(error.localizedDescription.UTF8String);
-        velocity = [device newComputePipelineStateWithFunction:[library newFunctionWithName:@"velocity"] error:&error];
-        if (!velocity) throw std::runtime_error(error.localizedDescription.UTF8String);
-        incomplete = [device newComputePipelineStateWithFunction:[library newFunctionWithName:@"incomplete"] error:&error];
-        if (!incomplete) throw std::runtime_error(error.localizedDescription.UTF8String);
-        multigrid = [device newComputePipelineStateWithFunction:[library newFunctionWithName:@"multigrid"] error:&error];
-        if (!multigrid) throw std::runtime_error(error.localizedDescription.UTF8String);
-        if (velocity.maxTotalThreadsPerThreadgroup < 256 || multi.maxTotalThreadsPerThreadgroup < 256 ||
-            pipeline.maxTotalThreadsPerThreadgroup < 256 || incomplete.maxTotalThreadsPerThreadgroup < 256 ||
-            multigrid.maxTotalThreadsPerThreadgroup < 256)
-            throw std::runtime_error("Metal threadgroup too small");
+        auto build = [&](NSString* name) {
+            NSError* failure = nil;
+            auto state = [device newComputePipelineStateWithFunction:[library newFunctionWithName:name] error:&failure];
+            if (!state) throw std::runtime_error(failure.localizedDescription.UTF8String);
+            if (state.maxTotalThreadsPerThreadgroup < 256) throw std::runtime_error("Metal threadgroup too small");
+            return state;
+        };
+        pipeline = build(@"pcg");
+        multi = build(@"distributed");
+        velocity = build(@"velocity");
+        incomplete = build(@"incomplete");
+        multigrid = build(@"multigrid");
         std::printf("Metal device=%s\n", device.name.UTF8String);
     }
 
-    template<class T> T* reserve(int slot, int n) {
-        const size_t bytes = sizeof(T)*std::max(n, 1);
+    template <class T>
+    T* reserve(int slot, int n) {
+        const size_t bytes = sizeof(T) * std::max(n, 1);
         if (buffers[slot].length < bytes)
             buffers[slot] = [device newBufferWithLength:bytes options:MTLResourceStorageModeShared];
         if (!buffers[slot]) throw std::runtime_error("Metal allocation failed");
@@ -247,20 +251,19 @@ struct Context {
 
     enum class Precon { Diagonal, Incomplete, GAMG };
 
-    int dispatchMulti(int n, int limit, Mode mode = Pressure, int colors = 0,
-                      Precon precon = Precon::Diagonal, int cycles = 1, bool factor = false,
-                      double reduction = 1e-2) {
+    int dispatchMulti(int n, int limit, Mode mode = Pressure, int colors = 0, Precon precon = Precon::Diagonal,
+                      int cycles = 1, bool factor = false, double reduction = 1e-2) {
         const bool external = precon != Precon::Diagonal;
-        const int groups = (n-1)/256+1;
+        const int groups = (n - 1) / 256 + 1;
         struct State {
             float initial, rho, alpha, beta, omega, target;
             int steps;
         };
         auto state = reserve<State>(6, 1);
         *state = {};
-        state->target = reduction*reduction;
+        state->target = reduction * reduction;
         for (int i = 8; i <= 10; ++i) reserve<float>(i, n);
-        reserve<float>(11, 2*groups);
+        reserve<float>(11, 2 * groups);
         reserve<float>(17, external ? n : 1);
         reserve<float>(18, external && mode == BiCG ? n : 1);
         if (precon == Precon::Incomplete) reserve<float>(19, n);
@@ -275,8 +278,7 @@ struct Context {
         // Batch iterations to avoid a CPU round trip for every dot product.
         int k = 0;
         using Clock = std::chrono::steady_clock;
-        auto stats = metalPressureStats;
-        const bool fuse = allowFusion && !(stats && stats->unfused);
+        auto stats = metalStats;
         do {
             int launches = 0;
             const auto start = stats ? Clock::now() : Clock::time_point{};
@@ -294,7 +296,7 @@ struct Context {
                 ++launches;
                 int args[4] = {n, stage, k, stage == 11 ? color : operation};
                 [encoder setBytes:args length:sizeof(args) atIndex:7];
-                [encoder dispatchThreadgroups:MTLSizeMake(count,1,1) threadsPerThreadgroup:MTLSizeMake(256,1,1)];
+                [encoder dispatchThreadgroups:MTLSizeMake(count, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
                 [encoder memoryBarrierWithScope:MTLBarrierScopeBuffers];
             };
             auto apply = [&](int input, bool transposed = false) {
@@ -302,7 +304,7 @@ struct Context {
                 const int before = launches;
                 if (precon == Precon::GAMG) {
                     [encoder setComputePipelineState:multigrid];
-                    launches += cycle.encode(encoder, buffers[input], buffers[output], cycles, fuse);
+                    launches += cycle.encode(encoder, buffers[input], buffers[output], cycles);
                 } else {
                     [encoder setComputePipelineState:incomplete];
                     for (int slot : {15, 16, 19}) [encoder setBuffer:buffers[slot] offset:0 atIndex:slot];
@@ -311,7 +313,8 @@ struct Context {
                     auto sweep = [&](int stage, int c) {
                         int args[] = {n, c, stage, int(transposed)};
                         [encoder setBytes:args length:sizeof(args) atIndex:20];
-                        [encoder dispatchThreadgroups:MTLSizeMake(groups,1,1) threadsPerThreadgroup:MTLSizeMake(256,1,1)];
+                        [encoder dispatchThreadgroups:MTLSizeMake(groups, 1, 1)
+                                threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
                         [encoder memoryBarrierWithScope:MTLBarrierScopeBuffers];
                         ++launches;
                     };
@@ -321,12 +324,13 @@ struct Context {
                     }
                     for (int c = 0; c < colors; ++c) sweep(1, c);
                     // The highest colour has no later neighbours.
-                    for (int c = colors-1-int(fuse); c >= 0; --c) sweep(2, c);
+                    for (int c = colors - 2; c >= 0; --c) sweep(2, c);
                 }
-                if (stats) stats->preconditionerDispatches += launches-before;
+                if (stats) stats->preconditionerDispatches += launches - before;
                 [encoder setComputePipelineState:mainPipeline];
             };
-            if (!limit) launch(7, groups);
+            if (!limit)
+                launch(7, groups);
             else if (!k) {
                 if (external && mode != BiCGStab) {
                     apply(4);
@@ -341,7 +345,7 @@ struct Context {
                 if (mode == GaussSeidel || mode == SymGaussSeidel) {
                     for (int c = 0; c < colors; ++c) launch(11, groups, c);
                     if (mode == SymGaussSeidel)
-                        for (int c = colors-1; c >= 0; --c) launch(11, groups, c);
+                        for (int c = colors - 1; c >= 0; --c) launch(11, groups, c);
                     launch(12, groups);
                     launch(13, 1);
                     continue;
@@ -350,8 +354,7 @@ struct Context {
                     // Matrix products, alpha and intermediate residual. BiCGStab
                     // adds the second product, omega and residual update.
                     for (int stage = 2; stage <= (mode == BiCG ? 5 : 9); ++stage) {
-                        if (external && mode == BiCGStab && (stage == 2 || stage == 6))
-                            apply(stage == 2 ? 9 : 8);
+                        if (external && mode == BiCGStab && (stage == 2 || stage == 6)) apply(stage == 2 ? 9 : 8);
                         if (external && mode == BiCG && stage == 5) {
                             apply(8);
                             apply(13, true);
@@ -379,15 +382,14 @@ struct Context {
             if (stats) {
                 ++stats->batches;
                 stats->dispatches += launches;
-                stats->encodeSeconds += std::chrono::duration<double>(submitted-start).count();
-                stats->waitSeconds += std::chrono::duration<double>(Clock::now()-submitted).count();
+                stats->encodeSeconds += std::chrono::duration<double>(submitted - start).count();
+                stats->waitSeconds += std::chrono::duration<double>(Clock::now() - submitted).count();
                 stats->gpuSeconds += command.GPUEndTime - command.GPUStartTime;
             }
             if (command.status != MTLCommandBufferStatusCompleted) throw std::runtime_error("Metal command failed");
         } while (!state->steps && k < limit);
         if (state->steps < 0) throw std::runtime_error("Metal Krylov breakdown");
-        if (limit && !state->steps)
-            throw std::runtime_error("Metal inner iteration limit " + std::to_string(limit));
+        if (limit && !state->steps) throw std::runtime_error("Metal inner iteration limit " + std::to_string(limit));
         return state->steps;
     }
 
@@ -402,215 +404,268 @@ struct Context {
         for (int i = 0; i < 7; ++i) [encoder setBuffer:buffers[i] offset:0 atIndex:i];
         int args[] = {n, limit};
         [encoder setBytes:args length:sizeof(args) atIndex:7];
-        [encoder dispatchThreadgroups:MTLSizeMake(1,1,1) threadsPerThreadgroup:MTLSizeMake(256,1,1)];
+        [encoder dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
         [encoder endEncoding];
         [command commit];
         [command waitUntilCompleted];
         if (command.status != MTLCommandBufferStatusCompleted) throw std::runtime_error("Metal command failed");
-        if (metalPressureStats) {
-            ++metalPressureStats->batches;
-            ++metalPressureStats->dispatches;
-            metalPressureStats->gpuSeconds += command.GPUEndTime - command.GPUStartTime;
+        if (metalStats) {
+            ++metalStats->batches;
+            ++metalStats->dispatches;
+            metalStats->gpuSeconds += command.GPUEndTime - command.GPUStartTime;
         }
         if (limit && !*steps) throw std::runtime_error("Metal PCG breakdown or inner iteration limit");
         return *steps;
     }
 };
 
+// What the fvSolution entry selects.
+struct Method {
+    Context::Mode mode = Context::Pressure;
+    Context::Precon precon = Context::Precon::Diagonal;
+
+    explicit Method(const SolverControls& c) {
+        const bool smooth = c.solver == "MetalSmoothSolver";
+        if (c.solver == "MetalPBiCGStab") mode = Context::BiCGStab;
+        if (c.solver == "MetalPBiCG") mode = Context::BiCG;
+        if (smooth) {
+            if (c.smoother != "GaussSeidel" && c.smoother != "symGaussSeidel")
+                throw std::invalid_argument("MetalSmoothSolver needs GaussSeidel or symGaussSeidel");
+            if (c.nSweeps != 1 || c.preconditioner != "none")
+                throw std::invalid_argument("MetalSmoothSolver requires nSweeps 1 and no preconditioner");
+            mode = c.smoother == "GaussSeidel" ? Context::GaussSeidel : Context::SymGaussSeidel;
+        } else if (pressure() && c.preconditioner == "GAMG") {
+            if (c.nVcycles < 1) throw std::invalid_argument("Metal GAMG requires nVcycles >= 1");
+            precon = Context::Precon::GAMG;
+        } else if (c.preconditioner == (pressure() ? "DIC" : "DILU")) {
+            precon = Context::Precon::Incomplete;
+        } else if (c.preconditioner != "diagonal") {
+            throw std::invalid_argument(c.solver + " does not support preconditioner " + c.preconditioner);
+        }
+    }
+
+    bool pressure() const { return mode == Context::Pressure; }
+    bool smoother() const { return mode == Context::GaussSeidel || mode == Context::SymGaussSeidel; }
+    bool gamg() const { return precon == Context::Precon::GAMG; }
+    bool incomplete() const { return precon == Context::Precon::Incomplete; }
+    bool singleGroup(int n) const { return pressure() && precon == Context::Precon::Diagonal && n <= smallGrid; }
+};
+
+void requireSupported(const LduMatrix& A, const Method& method, const SolverControls& c) {
+    if (A.nCells() > 0 && !A.addressing().nHalo() && (!method.pressure() || A.symmetric()) && !A.normShift() &&
+        !A.hasPsiAdjust() && !c.minIter)
+        return;
+    throw std::runtime_error(
+        "Unsupported Metal system n=" + std::to_string(A.nCells()) + " halo=" + std::to_string(A.addressing().nHalo()) +
+        " symmetric=" + std::to_string(A.symmetric()) + " shift=" + std::to_string(A.normShift() != nullptr) +
+        " solver=" + c.solver + "/" + c.preconditioner + " minIter=" + std::to_string(c.minIter));
+}
+
+// Copy the matrix to the GPU in FP32, with the sign that makes its diagonal
+// positive. Returns the number of colours of the coloured sweeps.
+int upload(Context& gpu, const LduMatrix& A, const Method& method, double sign) {
+    const int n = A.nCells();
+    const auto m = A.view();
+    const int entries = m.addr.rowOffsets[n];
+    auto offsets = gpu.reserve<int>(0, n + 1);
+    auto cols = gpu.reserve<int>(1, entries);
+    auto values = gpu.reserve<float>(2, entries);
+    auto diag = gpu.reserve<float>(3, n);
+    parallel_for(n + 1, [=](label i) { offsets[i] = m.addr.rowOffsets[i]; });
+    parallel_for(entries, [=](label j) {
+        cols[j] = m.addr.rowCols[j];
+        values[j] = sign * m.rowValues[j];
+    });
+    const label invalid = parallel_sum<label>(n, [=](label i) {
+        diag[i] = sign * m.diag[i];
+        return label(!(diag[i] > 0) || !std::isfinite(diag[i]));
+    });
+    if (invalid) throw std::runtime_error("Invalid Metal matrix diagonal");
+    if (method.mode == Context::BiCG || method.incomplete()) {
+        if (m.addr.rowWeights || A.addressing().hasInterfaces())
+            throw std::invalid_argument("Metal transpose and incomplete factors require unweighted local LDU");
+        auto transpose = gpu.reserve<float>(15, entries);
+        parallel_for(entries, [=](label j) { transpose[j] = sign * m.offDiag(~m.addr.rowEntries[j]); });
+    }
+    if (!method.smoother() && !method.incomplete()) return 0;
+    const auto& coloring = method.incomplete() ? A.addressing().diluColoring() : A.addressing().coloring();
+    std::copy_n(coloring.color.data(), n, gpu.reserve<int>(16, n));
+    return coloring.nColors;
+}
+
+// Relative L2 difference between the FP32 product on the GPU and A.Amul.
+double spmvError(Context& gpu, const LduMatrix& A, double sign, Array<scalar>& ax, Array<scalar>& tmp) {
+    const int n = A.nCells();
+    auto rhs = gpu.reserve<float>(4, n);
+    auto product = gpu.reserve<float>(5, n);
+    // A nonconstant probe also exercises the first system, whose x is zero.
+    for (int i = 0; i < n; ++i) tmp.data()[i] = rhs[i] = (i * 17 % 31) - 15;
+    gpu.dispatch(n, 0);
+    A.Amul(ax.span(), tmp.cspan());
+    double err2 = 0, ref2 = 0;
+    for (int i = 0; i < n; ++i) {
+        const double diff = sign * product[i] - ax.data()[i];
+        err2 += diff * diff;
+        ref2 += ax.data()[i] * ax.data()[i];
+    }
+    return std::sqrt(err2 / ref2);
+}
+
+void writeSnapshot(const char* path, const LduMatrix& A, Span<const scalar> x, Span<const scalar> b, double nf) {
+    const int n = A.nCells();
+    const auto m = A.view();
+    std::ofstream out(path);
+    out.exceptions(std::ios::badbit | std::ios::failbit);
+    out << std::setprecision(17) << n << " " << m.addr.rowOffsets[n] << " " << nf << "\n";
+    for (int i = 0; i < n; ++i) {
+        const int first = m.addr.rowOffsets[i], end = m.addr.rowOffsets[i + 1];
+        out << m.diag[i] << " " << b[i] << " " << x[i] << " " << end - first;
+        for (int j = first; j < end; ++j) out << " " << m.addr.rowCols[j] << " " << m.rowValues[j];
+        out << "\n";
+    }
+    out.close();
+}
+
+// The constant part of the error, removed exactly in FP64. Closed domains fix
+// the pressure level in one cell only, a nearly singular mode that FP32
+// restarts resolve slowly.
+class ConstantMode {
+    Array<scalar> rowSum_;
+    double energy_ = 0;
+
+public:
+    ConstantMode(const LduMatrix& A, Array<scalar>& tmp) : rowSum_(A.nCells()) {
+        scalar* one = tmp.data();
+        parallel_for(A.nCells(), [=](label i) { one[i] = 1; });
+        A.Amul(rowSum_.span(), tmp.cspan());
+        const scalar* row = rowSum_.data();
+        energy_ = parallel_sum<scalar>(A.nCells(), [=](label i) { return row[i]; });
+    }
+
+    // Updates x and its residual. Returns the new L1 norm of the residual.
+    double remove(int n, double sign, scalar* x, scalar* res, double norm) const {
+        if (!(energy_ * sign > 0)) return norm;
+        const double shift = parallel_sum<scalar>(n, [=](label i) { return res[i]; }) / energy_;
+        const scalar* row = rowSum_.data();
+        return parallel_sum<scalar>(n, [=](label i) {
+            x[i] += shift;
+            res[i] -= shift * row[i];
+            return std::abs(res[i]);
+        });
+    }
+};
+
+void printProfile(const std::string& name, const MetalStats& s) {
+    std::printf("MetalProfile %s levels=%d iterations=%d dispatches=%d precon=%d batches=%d gpu_s=%.9g encode_s=%.9g\n",
+                name.c_str(), s.levels, s.iterations, s.dispatches, s.preconditionerDispatches, s.batches, s.gpuSeconds,
+                s.encodeSeconds);
+}
+
+// Collects statistics for one solve: the caller's, or local ones to print
+// with VELA_METAL_PROFILE=1.
+struct StatsScope {
+    MetalStats* previous = metalStats;
+    const bool profile = !previous && std::getenv("VELA_METAL_PROFILE");
+    MetalStats local;
+
+    StatsScope() {
+        // CLI diagnostics must not run the optional SpMV validation probe.
+        local.validateSpmv = false;
+        if (profile) metalStats = &local;
+    }
+    ~StatsScope() { metalStats = previous; }
+    MetalStats& stats() { return previous ? *previous : local; }
+};
+
 }  // namespace
 
 SolverPerformance MetalLinearSolver::solve(const LduMatrix& A, Span<scalar> x, Span<const scalar> b) {
-    const auto& controls = controls_;
     @autoreleasepool {
-        const int n = A.nCells();
-        Context::Mode mode = Context::Pressure;
-        if (controls.solver == "MetalPBiCGStab") mode = Context::BiCGStab;
-        if (controls.solver == "MetalPBiCG") mode = Context::BiCG;
-        const bool smooth = controls.solver == "MetalSmoothSolver";
-        if (smooth) {
-            if (controls.smoother == "GaussSeidel") mode = Context::GaussSeidel;
-            else if (controls.smoother == "symGaussSeidel") mode = Context::SymGaussSeidel;
-            else throw std::invalid_argument("MetalSmoothSolver needs GaussSeidel or symGaussSeidel");
-            if (controls.nSweeps != 1 || controls.preconditioner != "none")
-                throw std::invalid_argument("MetalSmoothSolver requires nSweeps 1 and no preconditioner");
-        }
-        const bool gamg = mode == Context::Pressure && controls.preconditioner == "GAMG";
-        const bool ilu = mode == Context::Pressure ? controls.preconditioner == "DIC"
-                                                  : !smooth && controls.preconditioner == "DILU";
-        const auto precon = gamg ? Context::Precon::GAMG :
-                            ilu ? Context::Precon::Incomplete : Context::Precon::Diagonal;
-        if (n <= 0 || A.addressing().nHalo() || (mode == Context::Pressure && !A.symmetric()) ||
-            A.normShift() || A.hasPsiAdjust() || (!smooth && !gamg && !ilu && controls.preconditioner != "diagonal") ||
-            controls.minIter)
-            throw std::runtime_error("Unsupported Metal system n=" + std::to_string(n) +
-                                     " halo=" + std::to_string(A.addressing().nHalo()) +
-                                     " symmetric=" + std::to_string(A.symmetric()) +
-                                     " shift=" + std::to_string(A.normShift() != nullptr) +
-                                     " solver=" + controls.solver + "/" + controls.preconditioner +
-                                     " minIter=" + std::to_string(controls.minIter));
+        const Method method(controls_);
+        requireSupported(A, method, controls_);
         static thread_local Context gpu;
-        MetalPressureStats local;
-        // CLI diagnostics must not run the optional SpMV validation probe.
-        struct ProfileScope {
-            MetalPressureStats* previous = metalPressureStats;
-            ~ProfileScope() { metalPressureStats = previous; }
-        } scope;
-        const bool profile = !scope.previous && std::getenv("VELA_METAL_PROFILE");
-        if (profile) {
-            local.validateSpmv = false;
-            metalPressureStats = &local;
-        }
-        auto& stats = metalPressureStats ? *metalPressureStats : local;
-        stats.maxGroups = std::max(stats.maxGroups, mode == Context::Pressure && !gamg && !ilu && n <= smallGrid ? 1 : (n-1)/256+1);
+        StatsScope scope;
+        auto& stats = scope.stats();
+        const int n = A.nCells();
+        stats.maxGroups = std::max(stats.maxGroups, method.singleGroup(n) ? 1 : (n - 1) / 256 + 1);
         A.cacheRowValues();
-        auto m = A.view();
-        const int entries = m.addr.rowOffsets[n];
-        auto offsets = gpu.reserve<int>(0, n+1);
-        auto cols = gpu.reserve<int>(1, entries);
-        auto values = gpu.reserve<float>(2, entries);
-        auto diag = gpu.reserve<float>(3, n);
-        auto rhs = gpu.reserve<float>(4, n);
-        auto delta = gpu.reserve<float>(5, n);
-        const double sign = m.diag[0] > 0 ? 1 : -1;
-        parallel_for(n+1, [=](label i) { offsets[i] = m.addr.rowOffsets[i]; });
-        parallel_for(entries, [=](label j) {
-            cols[j] = m.addr.rowCols[j];
-            values[j] = sign*m.rowValues[j];
-        });
-        const label invalid = parallel_sum<label>(n, [=](label i) {
-            diag[i] = sign*m.diag[i];
-            return label(!(diag[i] > 0) || !std::isfinite(diag[i]));
-        });
-        if (invalid) throw std::runtime_error("Invalid Metal matrix diagonal");
+        const double sign = A.view().diag[0] > 0 ? 1 : -1;
+        const int colors = upload(gpu, A, method, sign);
 
-        int colors = 0;
-        if (smooth || ilu) {
-            const auto& coloring = ilu ? A.addressing().diluColoring() : A.addressing().coloring();
-            colors = coloring.nColors;
-            std::copy_n(coloring.color.data(), n, gpu.reserve<int>(16, n));
-        }
-        if (mode == Context::BiCG || ilu) {
-            if (m.addr.rowWeights || A.addressing().hasInterfaces())
-                throw std::invalid_argument("Metal transpose and incomplete factors require unweighted local LDU");
-            auto transpose = gpu.reserve<float>(15, entries);
-            parallel_for(entries, [=](label j) { transpose[j] = sign*m.offDiag(~m.addr.rowEntries[j]); });
-        }
         Array<scalar> ax(n), tmp(n);
-        scalar *axData = ax.data(), *res = tmp.data(), *solution = x.data();
-        const scalar* source = b.data();
-        if (metalPressureStats && stats.validateSpmv) {
-            // A nonconstant probe also exercises the first system, whose x is zero.
-            for (int i = 0; i < n; ++i) {
-                rhs[i] = (i*17 % 31) - 15;
-                tmp.data()[i] = rhs[i];
-            }
-            gpu.dispatch(n, 0);
-            A.Amul(ax.span(), tmp.cspan());
-            double err2 = 0, ref2 = 0;
-            for (int i = 0; i < n; ++i) {
-                const double diff = sign*delta[i] - ax.data()[i];
-                err2 += diff*diff;
-                ref2 += ax.data()[i]*ax.data()[i];
-            }
-            const double error = std::sqrt(err2/ref2);
+        if (stats.validateSpmv) {
+            const double error = spmvError(gpu, A, sign, ax, tmp);
             if (!(error <= 1e-5)) throw std::runtime_error("Metal SpMV disagrees with A.Amul");
             stats.maxSpmvError = std::max(stats.maxSpmvError, error);
         }
         A.Amul(ax.span(), x);
         const double nf = normFactor(A, x, b, ax.cspan(), tmp.span());
-        if (stats.snapshot && !stats.systems) {
-            std::ofstream out(stats.snapshot);
-            out.exceptions(std::ios::badbit | std::ios::failbit);
-            out << std::setprecision(17) << n << " " << entries << " " << nf << "\n";
-            for (int i = 0; i < n; ++i) {
-                out << m.diag[i] << " " << b[i] << " " << x[i] << " " << offsets[i+1]-offsets[i];
-                for (int j = offsets[i]; j < offsets[i+1]; ++j) out << " " << cols[j] << " " << m.rowValues[j];
-                out << "\n";
-            }
-            out.close();
-        }
+        if (stats.snapshot && !stats.systems) writeSnapshot(stats.snapshot, A, x, b, nf);
+
         SolverPerformance perf;
-        perf.solverName = (gamg || ilu) ? controls.preconditioner + controls.solver : controls.solver;
-        if (gamg) {
-            if (controls.nVcycles < 1) throw std::invalid_argument("Metal GAMG requires nVcycles >= 1");
-            if (!gamg_) gamg_ = GAMGHierarchy::shared(controls);
+        perf.solverName = controls_.solver;
+        if (method.gamg() || method.incomplete()) perf.solverName = controls_.preconditioner + controls_.solver;
+        std::unique_ptr<ConstantMode> constant;
+        if (method.gamg()) {
+            if (!gamg_) gamg_ = GAMGHierarchy::shared(controls_);
             GAMGHierarchy::acquire(gamg_, A.addressing());
             gamg_->update(A);
-            gpu.cycle.setup(gpu.device, *gamg_, controls, sign, gpu.buffers[0], gpu.buffers[1],
-                            gpu.buffers[2], gpu.buffers[3], !stats.unfused);
+            gpu.cycle.setup(gpu.device, *gamg_, controls_.metalCoarseScale, sign, gpu.buffers[0], gpu.buffers[1],
+                            gpu.buffers[2], gpu.buffers[3]);
             stats.levels = gamg_->nLevels();
             stats.regularRows = gpu.cycle.regularRows();
-            if (profile) std::printf("MetalGAMG regularRows=%d\n", stats.regularRows);
+            constant = std::make_unique<ConstantMode>(A, tmp);
         }
-        // Constant vector and its energy. Closed domains fix the pressure level
-        // in one cell only, a nearly singular mode that FP32 restarts resolve
-        // slowly.
-        Array<scalar> rowSum(gamg ? n : 0);
-        double energy = 0;
-        if (gamg) {
-            parallel_for(n, [=](label i) { res[i] = 1; });
-            A.Amul(rowSum.span(), tmp.cspan());
-            const scalar* row = rowSum.data();
-            energy = parallel_sum<scalar>(n, [=](label i) { return row[i]; });
-        }
+
+        auto rhs = gpu.reserve<float>(4, n);
+        auto delta = gpu.reserve<float>(5, n);
+        scalar *axData = ax.data(), *res = tmp.data(), *solution = x.data();
+        const scalar* source = b.data();
         int stalled = 0;
-        for (int outer = 0; ; ++outer) {
-            double sum = parallel_sum<scalar>(n, [=](label i) {
+        for (int outer = 0;; ++outer) {
+            double norm = parallel_sum<scalar>(n, [=](label i) {
                 res[i] = source[i] - axData[i];
                 return std::abs(res[i]);
             });
             const double previous = perf.finalResidual;
-            perf.finalResidual = sum/nf;
+            perf.finalResidual = norm / nf;
             if (!std::isfinite(perf.finalResidual)) throw std::runtime_error("Nonfinite Metal residual");
             if (!outer) perf.initialResidual = perf.finalResidual;
-            if (perf.checkConvergence(controls.tolerance, controls.relTol)) {
+            if (perf.checkConvergence(controls_.tolerance, controls_.relTol)) {
                 perf.converged = true;
                 ++stats.systems;
                 stats.maxResidual = std::max(stats.maxResidual, perf.finalResidual);
-                if (profile)
-                    std::printf("MetalProfile %s levels=%d iterations=%d dispatches=%d precon=%d batches=%d gpu_s=%.9g encode_s=%.9g\n",
-                                perf.solverName.c_str(), stats.levels, stats.iterations, stats.dispatches,
-                                stats.preconditionerDispatches, stats.batches, stats.gpuSeconds, stats.encodeSeconds);
+                if (scope.profile) printProfile(perf.solverName, stats);
                 return perf;
             }
-            stalled = outer && perf.finalResidual > 0.9*previous ? stalled+1 : 0;
+            stalled = outer && perf.finalResidual > 0.9 * previous ? stalled + 1 : 0;
             // A million-cell cavity needs more than 2000 steps in one correction.
             // The dictionary maxIter still bounds the whole solve.
-            const int limit = std::min<int>(5000, controls.maxIter-perf.nIterations);
+            const int limit = std::min<int>(5000, controls_.maxIter - perf.nIterations);
             if (stalled >= 2 || outer >= 16 || limit <= 0) {
                 const char* reason = stalled >= 2 ? "stagnation" : limit <= 0 ? "maxIter" : "outer limit";
-                throw std::runtime_error(std::string("Metal refinement: ") + reason +
-                                         " after " + std::to_string(outer) + " corrections: " + perf.str(12));
+                throw std::runtime_error(std::string("Metal refinement: ") + reason + " after " +
+                                         std::to_string(outer) + " corrections: " + perf.str(12));
             }
-            if (gamg && energy*sign > 0) {
-                // Remove the constant part of the error exactly.
-                const double shift = parallel_sum<scalar>(n, [=](label i) { return res[i]; })/energy;
-                const scalar* row = rowSum.data();
-                sum = parallel_sum<scalar>(n, [=](label i) {
-                    solution[i] += shift;
-                    res[i] -= shift*row[i];
-                    return std::abs(res[i]);
-                });
-            }
+            if (constant) norm = constant->remove(n, sign, solution, res, norm);
             // Scale before casting so late corrections do not underflow in r.r.
-            if (!(sum > 0)) throw std::runtime_error("Zero residual with unmet tolerance");
-            parallel_for(n, [=](label i) { rhs[i] = sign*res[i]/sum; });
+            if (!(norm > 0)) throw std::runtime_error("Zero residual with unmet tolerance");
+            parallel_for(n, [=](label i) { rhs[i] = sign * res[i] / norm; });
             // Do not solve past the requested residual. The margin covers the
             // different norms (L2 in the correction, L1 outside). Far from it,
             // restarting after two digits costs least in FP32.
-            const double need = 0.5*std::max<double>(controls.tolerance, controls.relTol*perf.initialResidual)/
+            const double need = 0.5 * std::max<double>(controls_.tolerance, controls_.relTol * perf.initialResidual) /
                                 perf.finalResidual;
-            const double least = mode == Context::Pressure ? 1e-2 : 1e-3;
-            const double reduction = need < least ? 1e-2 : need;
-            int steps;
-            if (mode == Context::Pressure && !gamg && !ilu && n <= smallGrid) steps = gpu.dispatch(n, limit);
-            else steps = gpu.dispatchMulti(n, limit, mode, colors, precon, controls.nVcycles, outer == 0, reduction);
+            const double reduction = need < (method.pressure() ? 1e-2 : 1e-3) ? 1e-2 : need;
+            const int steps = method.singleGroup(n) ? gpu.dispatch(n, limit)
+                                                    : gpu.dispatchMulti(n, limit, method.mode, colors, method.precon,
+                                                                        controls_.nVcycles, outer == 0, reduction);
             if (!outer) ++stats.gpuSystems;
             stats.peakInner = std::max(stats.peakInner, steps);
             ++stats.corrections;
             stats.iterations += steps;
             perf.nIterations += steps;
-            parallel_for(n, [=](label i) { solution[i] += sum*delta[i]; });
+            parallel_for(n, [=](label i) { solution[i] += norm * delta[i]; });
             A.Amul(ax.span(), x);
         }
     }

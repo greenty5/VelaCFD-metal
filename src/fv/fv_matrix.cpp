@@ -1036,12 +1036,11 @@ std::vector<linalg::SolverPerformance> FvMatrix<T>::solveImpl(linalg::LinearSolv
     if (solver.controls().maxIter == 0) return {};
     const auto& method = solver.controls().solver;
     if ((method == "MetalPBiCG" || method == "MetalPBiCGStab" || method == "MetalSmoothSolver") &&
-        (psi_->name() != "U" || !std::is_same_v<T, Vec3> || solver.controls().coupled ||
-         context().overset() || context().mesh().couplings().nGhosts > 0))
-        io::refuse("fvSolution", method + " requires segregated U without coupled or overset patches");
-    if (method == "MetalPCG" &&
-        (psi_->name() != "p" || !std::is_same_v<T, scalar> || context().overset() ||
+        (psi_->name() != "U" || !std::is_same_v<T, Vec3> || solver.controls().coupled || context().overset() ||
          context().mesh().couplings().nGhosts > 0))
+        io::refuse("fvSolution", method + " requires segregated U without coupled or overset patches");
+    if (method == "MetalPCG" && (psi_->name() != "p" || !std::is_same_v<T, scalar> || context().overset() ||
+                                 context().mesh().couplings().nGhosts > 0))
         io::refuse("fvSolution", "MetalPCG requires scalar pressure p without coupled or overset patches");
     const FvContext& ctx = context();
     if (const Overset* ov = plainSolve_ ? nullptr : ctx.overset()) {

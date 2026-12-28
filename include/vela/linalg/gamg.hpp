@@ -65,12 +65,11 @@ public:
     void vcycle(Span<scalar> x, Span<const scalar> b, bool symmetric, bool accumulate = false);
 
     // Borrowed views for backends using the same aggregation and Galerkin
-    // setup. Refresh after each update. Level zero has no transfer map.
+    // setup. Refresh after each update. Level zero has no aggregate map.
     struct CycleView {
         const LduMatrix& matrix;
-        Span<const label> aggregate, offsets, fineCells;
-        Span<const scalar> inverse;
-        label sweeps;
+        Span<const label> aggregate;  // coarse cell of each finer cell
+        Span<const scalar> inverse;   // dense inverse of the coarsest level
     };
     CycleView cycleView(label level) const;
 

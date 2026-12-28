@@ -1,3 +1,5 @@
+// VelaCFD - GPU-native finite-volume CFD
+// SPDX-License-Identifier: LicenseRef-PolyForm-Noncommercial-1.0.0
 R"msl(
 // mode 0: right-preconditioned BiCGStab, 1: two-sided BiCG, 2: coloured GS.
 // Each odd stage reduces the partial sums of the preceding vector stage.

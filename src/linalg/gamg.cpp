@@ -1917,19 +1917,9 @@ void GAMGHierarchy::update(const LduMatrix& A) {
 
 GAMGHierarchy::CycleView GAMGHierarchy::cycleView(label l) const {
     const auto& lev = *levels_.at(l);
-    CycleView view{matrix(l), {}, {}, {}, {}, 0};
-    if (l > 0) {
-        view.aggregate = lev.m->agg.cspan();
-        view.offsets = lev.m->cellOffsets.cspan();
-        view.fineCells = lev.m->fineCells.cspan();
-    }
-    if (l+1 == nLevels()) {
-        if (coarseDenseN_ > 0) view.inverse = {coarseInv_.data(), coarseDenseN_*coarseDenseN_};
-    } else {
-        label post;
-        bool scale;
-        levelSweeps(l, true, view.sweeps, post, scale);
-    }
+    CycleView view{matrix(l), {}, {}};
+    if (l > 0) view.aggregate = lev.m->agg.cspan();
+    if (l + 1 == nLevels() && coarseDenseN_ > 0) view.inverse = {coarseInv_.data(), coarseDenseN_ * coarseDenseN_};
     return view;
 }
 

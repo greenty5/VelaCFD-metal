@@ -2,7 +2,7 @@ cmake_minimum_required(VERSION 3.24)
 
 project(VelaCFD VERSION 0.10.0 DESCRIPTION "GPU-native finite-volume CFD with OpenFOAM case compatibility" LANGUAGES CXX)
 
-option(VELA_ENABLE_METAL_LINALG "Experimental Metal pressure solver for CPU FP64" OFF)
+option(VELA_ENABLE_METAL_LINALG "Experimental Metal linear solvers for macOS CPU FP64 builds" OFF)
 option(VELA_ENABLE_CUDA "Build the CUDA backend (otherwise the CPU reference backend)" ON)
 option(VELA_SINGLE_PRECISION "Use float instead of double for vela::scalar" OFF)
 option(VELA_BUILD_TESTS "Build unit tests" ON)
@@ -597,16 +597,16 @@ if(VELA_ENABLE_METAL_LINALG)
     message(FATAL_ERROR "Metal requires macOS CPU FP64 with CUDA and MPI disabled")
   endif()
   enable_language(OBJCXX)
-  target_sources(vela PRIVATE src/linalg/metal_pressure.mm)
+  target_sources(vela PRIVATE src/linalg/metal_solver.mm)
   set(_metal_flags -fobjc-arc -std=c++17)
   if(OpenMP_CXX_FOUND)
     # OpenMP::OpenMP_CXX adds its flags to C++ sources only.
     separate_arguments(_omp_flags NATIVE_COMMAND "${OpenMP_CXX_FLAGS}")
     list(APPEND _metal_flags ${_omp_flags})
-    set_source_files_properties(src/linalg/metal_pressure.mm PROPERTIES
+    set_source_files_properties(src/linalg/metal_solver.mm PROPERTIES
       INCLUDE_DIRECTORIES "${OpenMP_CXX_INCLUDE_DIRS}")
   endif()
-  set_source_files_properties(src/linalg/metal_pressure.mm PROPERTIES COMPILE_OPTIONS "${_metal_flags}")
+  set_source_files_properties(src/linalg/metal_solver.mm PROPERTIES COMPILE_OPTIONS "${_metal_flags}")
   set_property(SOURCE src/linalg/solver.cpp APPEND PROPERTY COMPILE_DEFINITIONS VELA_ENABLE_METAL_LINALG)
   target_link_libraries(vela PRIVATE "-framework Metal" "-framework Foundation")
 endif()

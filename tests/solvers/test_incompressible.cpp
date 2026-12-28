@@ -8,12 +8,9 @@
 //  * pressure-driven plane Poiseuille flow (SIMPLE and SIMPLEC) against the
 //    analytical profile.
 #include <cstdlib>
-#include <chrono>
-#include <fstream>
-#include <iomanip>
 #include <filesystem>
 #ifdef VELA_TEST_METAL_CAVITY
-#include "vela/linalg/metal_pressure.hpp"
+#include "vela/linalg/metal_solver.hpp"
 #endif
 #include <sstream>
 
@@ -39,21 +36,13 @@ const char* kCavityRef[] = {
 struct FlowFields {
     std::vector<Vec3> U;
     std::vector<scalar> p;
-    double seconds = 0;
-    int iterations = 0;
 };
 
-// Export fresh input decks for independent CLI timing, before running the solver.
-void exportCase(const std::string& c, const std::string& name) {
-    const char* root = std::getenv("VELA_TEST_EXPORT_CASES");
-    if (root && *root) {
-        std::filesystem::create_directories(root);
-        std::filesystem::copy(c, std::filesystem::path(root)/name, std::filesystem::copy_options::recursive);
-    }
-}
-
-FlowFields testCavity(const std::string& preconditioner = "DIC", const std::string& solverName = "DICPCG", int side = 20, int steps = 20, const std::string& deck = {}) {
-    const bool benchmark = side != 20;
+// With a deck, writes a side x side case there for metal_cpu_threads.py instead
+// of running it.
+FlowFields testCavity(const std::string& preconditioner = "DIC", const std::string& solverName = "DICPCG",
+                      int side = 20, int steps = 20, const std::string& deck = {}) {
+    const bool benchmark = !deck.empty();
     TempDir dir("cavity");
     const std::string c = dir.str();
     // xMin, xMax, yMin: fixedWalls; yMax: movingWall (contiguous after
@@ -66,11 +55,12 @@ FlowFields testCavity(const std::string& preconditioner = "DIC", const std::stri
                {"frontAndBack", "empty"},
                {"frontAndBack", "empty"}});
     const double dt = benchmark ? 0.0001 : 0.005;
-    const std::string timeSettings = "endTime " + std::to_string(dt*steps) + "; deltaT " +
-        std::to_string(dt) + "; writeControl timeStep; writeInterval " + std::to_string(steps) + "; ";
+    const std::string timeSettings = "endTime " + std::to_string(dt * steps) + "; deltaT " + std::to_string(dt) +
+                                     "; writeControl timeStep; writeInterval " + std::to_string(steps) + "; ";
     writeText(c + "/system/controlDict", header("dictionary", "system", "controlDict") +
                                              "application pimpleFoam;\nstartFrom startTime;\nstartTime 0;\n"
-                                             "stopAt endTime; " + timeSettings + "writeFormat ascii;\nwritePrecision 10;\n");
+                                             "stopAt endTime; " +
+                                             timeSettings + "writeFormat ascii;\nwritePrecision 10;\n");
     writeText(c + "/system/fvSchemes",
               header("dictionary", "system", "fvSchemes") +
                   "ddtSchemes { default Euler; }\ngradSchemes { default Gauss linear; grad(p) Gauss linear; }\n"
@@ -82,9 +72,8 @@ FlowFields testCavity(const std::string& preconditioner = "DIC", const std::stri
     const std::string method = solverName == "MetalPCG" ? "MetalPCG" : "PCG";
     const std::string maxIter = benchmark ? "20000" : dp64 ? "5000" : "300";
     writeText(c + "/system/fvSolution",
-              header("dictionary", "system", "fvSolution") +
-                  "solvers\n{\n    p { solver " + method + "; preconditioner " + preconditioner + "; tolerance " + tol + "; relTol 0; maxIter " +
-                  maxIter +
+              header("dictionary", "system", "fvSolution") + "solvers\n{\n    p { solver " + method +
+                  "; preconditioner " + preconditioner + "; tolerance " + tol + "; relTol 0; maxIter " + maxIter +
                   "; }\n"
                   "    pFinal { $p; }\n"
                   "    \"U|UFinal\" { solver smoothSolver; smoother symGaussSeidel; tolerance " +
@@ -106,27 +95,13 @@ FlowFields testCavity(const std::string& preconditioner = "DIC", const std::stri
                               "    frontAndBack { type empty; }\n}\n");
 
     std::ostringstream log;
-    if (!deck.empty()) {
+    if (benchmark) {
         std::filesystem::copy(c, deck, std::filesystem::copy_options::recursive);
         return {};
     }
-    if (!benchmark && preconditioner == "diagonal") exportCase(c, "cavity_" + method);
-    const auto start = std::chrono::steady_clock::now();
     solvers::PimpleSolver s(c, log);
     CHECK(s.run() == 0);
-    const double seconds = std::chrono::duration<double>(std::chrono::steady_clock::now()-start).count();
-    CHECK(std::abs(s.runTime().value() - dt*steps) < 1e-12);
-    if (benchmark) {
-        std::istringstream lines(log.str());
-        int iterations = 0, solves = 0;
-        for (std::string line; std::getline(lines, line); ) {
-            if (line.find(solverName + ":  Solving for p,") == std::string::npos) continue;
-            iterations += std::stoi(line.substr(line.find_last_of(' ')+1));
-            ++solves;
-        }
-        CHECK(solves == 2*steps);
-        return {s.U().internalToHost(), s.p().internalToHost(), seconds, iterations};
-    }
+    CHECK(std::abs(s.runTime().value() - dt * steps) < 1e-12);
     const auto U = s.U().internalToHost();
     const auto p = s.p().internalToHost();
     const double tU = vela::test::tol(2e-6, 2e-4), tp = vela::test::tol(2e-6, 2e-3);
@@ -153,10 +128,10 @@ FlowFields testPoiseuille(bool consistent, int scale = 1, const std::string& met
     TempDir dir(consistent ? "poiseuilleC" : "poiseuille");
     const std::string c = dir.str();
     const double L = 1, H = 0.1, nu = 0.01, dp = 1;
-    const label ny = 20*scale;
+    const label ny = 20 * scale;
     const bool dp64 = vela::test::tol(1, 0) == 1;
     const std::string endTime = dp64 ? "3000" : "600";
-    writeMesh(c, 10*scale, ny, {scalar(L), scalar(H), scalar(0.01)},
+    writeMesh(c, 10 * scale, ny, {scalar(L), scalar(H), scalar(0.01)},
               {{"inlet", "patch"},
                {"outlet", "patch"},
                {"walls", "wall"},
@@ -183,15 +158,14 @@ FlowFields testPoiseuille(bool consistent, int scale = 1, const std::string& met
     // looser solver tolerances. (Uy is round-off noise, so only p is
     // under residual control.)
     const std::string lsTol = dp64 ? "1e-10; maxIter 1000" : "1e-5; maxIter 50";
-    const std::string pressure = method == "GAMG" ? "GAMG; smoother GaussSeidel" :
-                                 method + "; preconditioner diagonal; solverSelection exact";
+    const std::string pressure =
+        method == "GAMG" ? "GAMG; smoother GaussSeidel" : method + "; preconditioner diagonal; solverSelection exact";
     // The fine grid is still accelerating at the original pressure threshold.
-    const std::string control = method == "GAMG" ? (dp64 ? " residualControl { p 1e-8; }" : "")
-                                                 : " residualControl { p 1e-10; }";
+    const std::string control =
+        method == "GAMG" ? (dp64 ? " residualControl { p 1e-8; }" : "") : " residualControl { p 1e-10; }";
     const std::string pressureTol = method == "GAMG" ? lsTol : "1e-12; maxIter 1000";
-    writeText(c + "/system/fvSolution", header("dictionary", "system", "fvSolution") +
-                                            "solvers\n{\n    p { solver " + pressure + "; tolerance " +
-                                            pressureTol +
+    writeText(c + "/system/fvSolution", header("dictionary", "system", "fvSolution") + "solvers\n{\n    p { solver " +
+                                            pressure + "; tolerance " + pressureTol +
                                             "; relTol 0.05; }\n"
                                             "    U { solver smoothSolver; smoother symGaussSeidel; tolerance " +
                                             lsTol +
@@ -210,7 +184,6 @@ FlowFields testPoiseuille(bool consistent, int scale = 1, const std::string& met
                               "    outlet { type fixedValue; value uniform 0; }\n"
                               "    walls { type zeroGradient; }\n    frontAndBack { type empty; }\n}\n");
     std::ostringstream log;
-    if (method != "GAMG") exportCase(c, "channel" + std::to_string(scale) + "_" + method);
     solvers::SimpleSolver s(c, log);
     CHECK(s.run() == 0);
     if (dp64) {
@@ -234,11 +207,11 @@ FlowFields testPoiseuille(bool consistent, int scale = 1, const std::string& met
         const auto name = method == "MetalPCG" ? "MetalPCG" : "diagonalPCG";
         CHECK(log.str().find(std::string(name) + ":  Solving for p") != std::string::npos);
         double mean = 0;
-        for (const auto& u : U) mean += u.x/U.size();
-        const double flowError = std::abs(mean/(G*H*H/(12*nu))-1);
-        std::printf("%s cells=%zu SIMPLE=%d profile=%.8g flow=%.8g\n",
-                    method.c_str(), U.size(), int(s.runTime().timeIndex()), maxErr/maxU, flowError);
-        CHECK(flowError < 0.01/(scale*scale));
+        for (const auto& u : U) mean += u.x / U.size();
+        const double flowError = std::abs(mean / (G * H * H / (12 * nu)) - 1);
+        std::printf("%s cells=%zu SIMPLE=%d profile=%.8g flow=%.8g\n", method.c_str(), U.size(),
+                    int(s.runTime().timeIndex()), maxErr / maxU, flowError);
+        CHECK(flowError < 0.01 / (scale * scale));
     }
     // Second-order scheme: wall cells carry an O(dy^2) error.
     CHECK(maxErr < vela::test::tol(5e-3, 2e-2) * maxU);
@@ -250,89 +223,56 @@ FlowFields testPoiseuille(bool consistent, int scale = 1, const std::string& met
 }
 
 #ifdef VELA_TEST_METAL_CAVITY
-std::pair<double, double> compare(const FlowFields& cpu, const FlowFields& metal, const linalg::MetalPressureStats& stats, bool closed) {
+void compare(const FlowFields& cpu, const FlowFields& metal, const linalg::MetalStats& stats, bool closed) {
     CHECK(stats.gpuSystems > 0);
-    std::printf("gpuSystems=%d groups=%d maxSpMV_L2=%.9g\n",
-                stats.gpuSystems, stats.maxGroups, stats.maxSpmvError);
+    std::printf("gpuSystems=%d groups=%d maxSpMV_L2=%.9g\n", stats.gpuSystems, stats.maxGroups, stats.maxSpmvError);
     double du = 0, u2 = 0, dp = 0, p2 = 0;
     for (size_t i = 0; i < cpu.p.size(); ++i) {
         const auto diff = metal.U[i] - cpu.U[i];
-        du += diff.x*diff.x + diff.y*diff.y + diff.z*diff.z;
+        du += diff.x * diff.x + diff.y * diff.y + diff.z * diff.z;
         const auto v = cpu.U[i];
-        u2 += v.x*v.x + v.y*v.y + v.z*v.z;
+        u2 += v.x * v.x + v.y * v.y + v.z * v.z;
         const double ref = cpu.p[i] - (closed ? cpu.p[0] : 0);
         const double err = metal.p[i] - (closed ? metal.p[0] : 0) - ref;
-        dp += err*err;
-        p2 += ref*ref;
+        dp += err * err;
+        p2 += ref * ref;
     }
-    std::printf("systems=%d corrections=%d iterations=%d maxResidual=%.9g U_L2=%.9g p_L2=%.9g\n",
-                stats.systems, stats.corrections, stats.iterations, stats.maxResidual,
-                std::sqrt(du/u2), std::sqrt(dp/p2));
-    CHECK(std::sqrt(du/u2) <= 1e-5);
-    CHECK(std::sqrt(dp/p2) <= 1e-5);
-    return {std::sqrt(du/u2), std::sqrt(dp/p2)};
+    std::printf("systems=%d corrections=%d iterations=%d maxResidual=%.9g U_L2=%.9g p_L2=%.9g\n", stats.systems,
+                stats.corrections, stats.iterations, stats.maxResidual, std::sqrt(du / u2), std::sqrt(dp / p2));
+    CHECK(std::sqrt(du / u2) <= 1e-5);
+    CHECK(std::sqrt(dp / p2) <= 1e-5);
 }
 
-void benchmarkCavity(const char* output, int trials, int steps) {
-    std::ofstream csv(output);
-    csv.exceptions(std::ios::failbit | std::ios::badbit);
-    csv << "cells,steps,trial,cpu_s,metal_s,cpu_iters,metal_iters,peak_inner,corrections,batches,dispatches,"
-           "encode_s,wait_s,gpu_s,U_L2,p_L2,max_residual\n" << std::setprecision(12);
-    for (int side : {100, 200, 316}) {
-        for (int trial = 0; trial <= trials; ++trial) {
-            linalg::MetalPressureStats stats;
-            stats.validateSpmv = false;
-            FlowFields cpu, metal;
-            auto runCpu = [&] { cpu = testCavity("diagonal", "diagonalPCG", side, steps); };
-            if (trial % 2 == 0) runCpu();
-            linalg::metalPressureStats = &stats;
-            metal = testCavity("diagonal", "MetalPCG", side, steps);
-            linalg::metalPressureStats = nullptr;
-            if (trial % 2) runCpu();
-            CHECK(stats.gpuSystems == 2*steps);
-            CHECK(stats.iterations == metal.iterations);
-            auto errors = compare(cpu, metal, stats, true);
-            csv << side*side << ',' << steps << ',' << trial << ',' << cpu.seconds << ',' << metal.seconds << ','
-                << cpu.iterations << ',' << stats.iterations << ',' << stats.peakInner << ','
-                << stats.corrections << ',' << stats.batches << ',' << stats.dispatches << ','
-                << stats.encodeSeconds << ',' << stats.waitSeconds << ',' << stats.gpuSeconds << ','
-                << errors.first << ',' << errors.second << ',' << stats.maxResidual << std::endl;
-        }
-    }
-}
 #endif
 
 }  // namespace
 
-int main(int argc, char** argv) {
+int main([[maybe_unused]] int argc, [[maybe_unused]] char** argv) {
 #ifdef VELA_TEST_METAL_CAVITY
     if (argc > 1 && std::string(argv[1]) == "export") {
-        if (argc != 6 || std::stoi(argv[2]) <= 20 || std::stoi(argv[3]) < 1 ||
-            std::filesystem::exists(argv[5])) return 2;
+        if (argc != 6 || std::stoi(argv[2]) <= 20 || std::stoi(argv[3]) < 1 || std::filesystem::exists(argv[5]))
+            return 2;
         const std::string method = argv[4];
         if (method != "diagonalPCG" && method != "MetalPCG") return 2;
         testCavity("diagonal", method, std::stoi(argv[2]), std::stoi(argv[3]), argv[5]);
-    } else if (argc > 1 && std::string(argv[1]) == "benchmark") {
-        if (argc != 5 || std::stoi(argv[3]) < 0 || std::stoi(argv[4]) < 1) return 2;
-        benchmarkCavity(argv[2], std::stoi(argv[3]), std::stoi(argv[4]));
     } else if (argc == 2 && std::string(argv[1]) == "channel") {
         for (int scale : {1, 2}) {
             const auto cpu = testPoiseuille(false, scale, "PCG");
-            linalg::MetalPressureStats stats;
-            linalg::metalPressureStats = &stats;
+            linalg::MetalStats stats;
+            linalg::metalStats = &stats;
             const auto metal = testPoiseuille(false, scale, "MetalPCG");
-            linalg::metalPressureStats = nullptr;
+            linalg::metalStats = nullptr;
             CHECK(stats.gpuSystems == stats.systems);
             if (scale == 2) CHECK(stats.maxGroups > 1);
             compare(cpu, metal, stats, false);
         }
     } else {
         const auto cpu = testCavity("diagonal", "diagonalPCG");
-        linalg::MetalPressureStats stats;
+        linalg::MetalStats stats;
         stats.snapshot = "cavity_pressure.txt";
-        linalg::metalPressureStats = &stats;
+        linalg::metalStats = &stats;
         const auto metal = testCavity("diagonal", "MetalPCG");
-        linalg::metalPressureStats = nullptr;
+        linalg::metalStats = nullptr;
         CHECK(stats.systems == 40);
         CHECK(stats.gpuSystems == stats.systems);
         compare(cpu, metal, stats, true);

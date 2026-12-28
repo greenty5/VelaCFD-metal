@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: LicenseRef-PolyForm-Noncommercial-1.0.0
 #include "vela/linalg/solver.hpp"
 #ifdef VELA_ENABLE_METAL_LINALG
-#include "vela/linalg/metal_pressure.hpp"
+#include "vela/linalg/metal_solver.hpp"
 #endif
 
 #include <algorithm>

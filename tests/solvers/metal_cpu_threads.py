@@ -2,7 +2,8 @@
 Run from a build with both OpenMP and Metal:
 python3 -B ../../tests/solvers/metal_cpu_threads.py FRESH_DIR SIDE STEPS REPEATS MODE... > results.csv
 MODE is cpu:THREADS (GAMG-PCG and DILU-PBiCGStab), gamg:THREADS (GAMG and symGaussSeidel) or
-metal:THREADS[:KEY=VALUE...] (host threads, entries of the pressure solver). The first MODE is the reference for the field differences.
+metal:THREADS[:KEY=VALUE...] (host threads, entries of the pressure solver). The first MODE is the reference for the
+field differences.
 The time step keeps nu*dt/h^2 = 10: two pressure corrections diverge at 30 and above on 1000 x 1000 cells.
 """
 import csv
@@ -14,18 +15,34 @@ import subprocess
 import sys
 import time
 
-from metal_cavity_compare import configure, prepare, read
+from metal_mesh_suite import values
 
 
 def norm_difference(reference, case, name):
-    a, b = [read(max((d for d in c.iterdir() if re.fullmatch(r'[\d.e-]+', d.name) and d.name != '0'),
+    a, b = [values(max((d for d in c.iterdir() if re.fullmatch(r'[\d.e-]+', d.name) and d.name != '0'),
                      key=lambda d: float(d.name))/name) for c in (reference, case)]
     x, y = (a[0], b[0]) if name == 'p' else (0., 0.)
     return (sum(((u-x)-(v-y))**2 for u, v in zip(a, b))/sum((u-x)**2 for u in a))**0.5
 
 
+def configure(case, metal, options):
+    """Replace the exported solvers by GAMG-PCG for p and DILU-PBiCGStab for U."""
+    path = case/'system/fvSolution'
+    prefix = 'solver Metal' if metal else 'solver '
+
+    def entry(match):
+        if 'PCG' in match[0]:
+            return prefix+'PCG; preconditioner GAMG; nVcycles 1; '+options
+        return prefix+'PBiCGStab; preconditioner DILU; '
+    path.write_text(re.sub(r'solver [^{}]+?(?=tolerance)', entry, path.read_text()))
+
+
 def setup(root, side, steps):
-    template, env = prepare(root, side, steps)
+    root.mkdir(parents=True)
+    template = root/'template'
+    subprocess.run(['tests/test_metal_cavity', 'export', str(side), str(steps), 'MetalPCG', template], check=True,
+                   stdout=sys.stderr)
+    env = dict(os.environ, VELA_SOLVER_SELECTION='exact', VELA_PCG_GAMG='0')
     dt = 10*(0.1/side)**2/0.01
     control = template/'system/controlDict'
     control.write_text(re.sub(r'endTime [\d.]+; deltaT [\d.]+;', f'endTime {dt*steps:.12g}; deltaT {dt:.12g};',
@@ -39,12 +56,12 @@ def solve(template, env, case, mode, steps):
     env = dict(env, OMP_NUM_THREADS=threads)
     if kind == 'metal':
         env['VELA_METAL_PROFILE'] = '1'
-    configure(case, 'GAMG', 'DILU', kind == 'metal', kind == 'metal',
-              ''.join(o.replace('=', ' ')+'; ' for o in options))
+    configure(case, kind == 'metal', ''.join(o.replace('=', ' ')+'; ' for o in options))
     if kind == 'gamg':
         path = case/'system/fvSolution'
-        text = path.read_text().replace('solver PCG; preconditioner GAMG; nVcycles 1;', 'solver GAMG; smoother GaussSeidel;')
-        path.write_text(text.replace('solver PBiCGStab; preconditioner DILU; nVcycles 1;',
+        text = path.read_text().replace('solver PCG; preconditioner GAMG; nVcycles 1;',
+                                        'solver GAMG; smoother GaussSeidel;')
+        path.write_text(text.replace('solver PBiCGStab; preconditioner DILU;',
                                      'solver smoothSolver; smoother symGaussSeidel;'))
     log = case.with_name(case.name+'.log')
     with log.open('w') as stream:
@@ -73,7 +90,8 @@ def main(root, side, steps, repeats, modes):
         rows = {}
         for mode in modes[k:] + modes[:k]:
             case = root/f"{re.sub('[:=]', '_', mode)}_{trial}"
-            rows[mode] = dict(cells=side**2, steps=steps, trial=trial, mode=mode, **solve(template, env, case, mode, steps))
+            rows[mode] = dict(cells=side**2, steps=steps, trial=trial, mode=mode,
+                              **solve(template, env, case, mode, steps))
             if trial:
                 shutil.rmtree(case)  # Repeats are deterministic; keep the logs and the first fields.
         for mode in modes:

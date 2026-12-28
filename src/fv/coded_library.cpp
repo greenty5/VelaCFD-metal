@@ -374,9 +374,8 @@ EntryFunction load(const Source& src, std::ostream& log) {
         log << "Creating new library in \"" << lib.string() << "\"\n";
         const fs::path tmp = lib.string() + ".tmp" + std::to_string(::getpid());
         const fs::path out = dir / ("compile" + std::to_string(::getpid()) + ".log");
-        const std::string cmd = cxx + " " + flags + quoteShell(dir.string()) + " -o " +
-                                quoteShell(tmp.string()) + " " + quoteShell((dir / "code.C").string()) + " > " +
-                                quoteShell(out.string()) + " 2>&1";
+        const std::string cmd = cxx + " " + flags + quoteShell(dir.string()) + " -o " + quoteShell(tmp.string()) + " " +
+                                quoteShell((dir / "code.C").string()) + " > " + quoteShell(out.string()) + " 2>&1";
         const int rc = std::system(cmd.c_str());
         if (rc != 0) {
             std::string msg = readFile(out);
