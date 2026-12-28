@@ -110,6 +110,7 @@ class MetalCycle {
 
 public:
     int regularRows() const { return regular_; }
+    int levels() const { return int(levels_.size()); }
 
     // Keep every other level, about four fine cells per coarse one, and
     // compose the pairings. The Galerkin matrices stay those of the maps.

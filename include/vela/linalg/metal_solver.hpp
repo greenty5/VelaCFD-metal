@@ -13,12 +13,10 @@ struct MetalStats {
     int systems = 0;
     int batches = 0;
     int dispatches = 0;
-    int peakInner = 0;
-    int levels = 0;
+    int levels = 0;  // of the GPU cycle
     int regularRows = 0;
     int preconditionerDispatches = 0;
     double encodeSeconds = 0;
-    double waitSeconds = 0;
     double gpuSeconds = 0;
     int maxGroups = 0;
     bool validateSpmv = true;
@@ -27,7 +25,6 @@ struct MetalStats {
     int corrections = 0;
     int iterations = 0;
     double maxResidual = 0;
-    const char* snapshot = nullptr;
 };
 inline thread_local MetalStats* metalStats = nullptr;
 

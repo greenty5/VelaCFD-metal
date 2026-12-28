@@ -10,8 +10,6 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
-#include <fstream>
-#include <iomanip>
 #include <stdexcept>
 #include <string>
 
@@ -23,6 +21,8 @@ namespace {
 
 // Keep the low-overhead single-group kernel for small systems.
 constexpr int smallGrid = 512;
+// Iterations after which the velocity kernel restarts BiCG.
+constexpr int bicgRestart = 48;
 const char* source = R"msl(
 #include <metal_stdlib>
 using namespace metal;
@@ -98,6 +98,8 @@ kernel void pcg(device const int* offsets [[buffer(0)]],
         threadgroup_barrier(mem_flags::mem_threadgroup);
         rho = next;
     }
+    // Out of iterations: delta is still a valid correction.
+    if (t == 0) steps[0] = args.y;
 }
 // Each dispatch is a global synchronization boundary. Each vector stage
 // produces one pair of partial sums per group, consumed by one reduction.
@@ -220,7 +222,11 @@ struct Context {
         if (!queue) throw std::runtime_error("Metal device or queue unavailable");
         NSError* error = nil;
         auto options = [MTLCompileOptions new];
-        options.mathMode = MTLMathModeSafe;
+        // The kernels also need the Metal Shading Language 3.2 of that release.
+        if (@available(macOS 15.0, *))
+            options.mathMode = MTLMathModeSafe;
+        else
+            throw std::runtime_error("The Metal solvers require macOS 15 or newer");
         auto library = [device newLibraryWithSource:@(source) options:options error:&error];
         if (!library) throw std::runtime_error(error.localizedDescription.UTF8String);
         auto build = [&](NSString* name) {
@@ -305,6 +311,8 @@ struct Context {
                 if (precon == Precon::GAMG) {
                     [encoder setComputePipelineState:multigrid];
                     launches += cycle.encode(encoder, buffers[input], buffers[output], cycles);
+                    // The cycle binds its own buffers, and a one-level hierarchy never returns to the result.
+                    [encoder setBuffer:buffers[output] offset:0 atIndex:output];
                 } else {
                     [encoder setComputePipelineState:incomplete];
                     for (int slot : {15, 16, 19}) [encoder setBuffer:buffers[slot] offset:0 atIndex:slot];
@@ -344,8 +352,9 @@ struct Context {
                 ++k;
                 if (mode == GaussSeidel || mode == SymGaussSeidel) {
                     for (int c = 0; c < colors; ++c) launch(11, groups, c);
+                    // Sweeping the highest colour twice in a row changes nothing.
                     if (mode == SymGaussSeidel)
-                        for (int c = colors - 1; c >= 0; --c) launch(11, groups, c);
+                        for (int c = colors - 2; c >= 0; --c) launch(11, groups, c);
                     launch(12, groups);
                     launch(13, 1);
                     continue;
@@ -383,14 +392,13 @@ struct Context {
                 ++stats->batches;
                 stats->dispatches += launches;
                 stats->encodeSeconds += std::chrono::duration<double>(submitted - start).count();
-                stats->waitSeconds += std::chrono::duration<double>(Clock::now() - submitted).count();
                 stats->gpuSeconds += command.GPUEndTime - command.GPUStartTime;
             }
             if (command.status != MTLCommandBufferStatusCompleted) throw std::runtime_error("Metal command failed");
         } while (!state->steps && k < limit);
         if (state->steps < 0) throw std::runtime_error("Metal Krylov breakdown");
-        if (limit && !state->steps) throw std::runtime_error("Metal inner iteration limit " + std::to_string(limit));
-        return state->steps;
+        // Out of iterations, the iterate is still a valid correction.
+        return state->steps ? state->steps : k;
     }
 
     int dispatch(int n, int limit) {
@@ -414,7 +422,7 @@ struct Context {
             ++metalStats->dispatches;
             metalStats->gpuSeconds += command.GPUEndTime - command.GPUStartTime;
         }
-        if (limit && !*steps) throw std::runtime_error("Metal PCG breakdown or inner iteration limit");
+        if (limit && !*steps) throw std::runtime_error("Metal PCG breakdown");
         return *steps;
     }
 };
@@ -511,21 +519,6 @@ double spmvError(Context& gpu, const LduMatrix& A, double sign, Array<scalar>& a
     return std::sqrt(err2 / ref2);
 }
 
-void writeSnapshot(const char* path, const LduMatrix& A, Span<const scalar> x, Span<const scalar> b, double nf) {
-    const int n = A.nCells();
-    const auto m = A.view();
-    std::ofstream out(path);
-    out.exceptions(std::ios::badbit | std::ios::failbit);
-    out << std::setprecision(17) << n << " " << m.addr.rowOffsets[n] << " " << nf << "\n";
-    for (int i = 0; i < n; ++i) {
-        const int first = m.addr.rowOffsets[i], end = m.addr.rowOffsets[i + 1];
-        out << m.diag[i] << " " << b[i] << " " << x[i] << " " << end - first;
-        for (int j = first; j < end; ++j) out << " " << m.addr.rowCols[j] << " " << m.rowValues[j];
-        out << "\n";
-    }
-    out.close();
-}
-
 // The constant part of the error, removed exactly in FP64. Closed domains fix
 // the pressure level in one cell only, a nearly singular mode that FP32
 // restarts resolve slowly.
@@ -600,7 +593,6 @@ SolverPerformance MetalLinearSolver::solve(const LduMatrix& A, Span<scalar> x, S
         }
         A.Amul(ax.span(), x);
         const double nf = normFactor(A, x, b, ax.cspan(), tmp.span());
-        if (stats.snapshot && !stats.systems) writeSnapshot(stats.snapshot, A, x, b, nf);
 
         SolverPerformance perf;
         perf.solverName = controls_.solver;
@@ -612,7 +604,7 @@ SolverPerformance MetalLinearSolver::solve(const LduMatrix& A, Span<scalar> x, S
             gamg_->update(A);
             gpu.cycle.setup(gpu.device, *gamg_, controls_.metalCoarseScale, sign, gpu.buffers[0], gpu.buffers[1],
                             gpu.buffers[2], gpu.buffers[3]);
-            stats.levels = gamg_->nLevels();
+            stats.levels = gpu.cycle.levels();
             stats.regularRows = gpu.cycle.regularRows();
             constant = std::make_unique<ConstantMode>(A, tmp);
         }
@@ -621,7 +613,16 @@ SolverPerformance MetalLinearSolver::solve(const LduMatrix& A, Span<scalar> x, S
         auto delta = gpu.reserve<float>(5, n);
         scalar *axData = ax.data(), *res = tmp.data(), *solution = x.data();
         const scalar* source = b.data();
-        int stalled = 0;
+        // Corrections that reached their own target, and how many of the latest left the FP64 residual in place.
+        int full = 0, stalled = 0;
+        bool reached = false;
+        auto finish = [&](bool converged) {
+            perf.converged = converged;
+            ++stats.systems;
+            stats.maxResidual = std::max(stats.maxResidual, perf.finalResidual);
+            if (scope.profile) printProfile(perf.solverName, stats);
+            return perf;
+        };
         for (int outer = 0;; ++outer) {
             double norm = parallel_sum<scalar>(n, [=](label i) {
                 res[i] = source[i] - axData[i];
@@ -631,25 +632,29 @@ SolverPerformance MetalLinearSolver::solve(const LduMatrix& A, Span<scalar> x, S
             perf.finalResidual = norm / nf;
             if (!std::isfinite(perf.finalResidual)) throw std::runtime_error("Nonfinite Metal residual");
             if (!outer) perf.initialResidual = perf.finalResidual;
-            if (perf.checkConvergence(controls_.tolerance, controls_.relTol)) {
-                perf.converged = true;
-                ++stats.systems;
-                stats.maxResidual = std::max(stats.maxResidual, perf.finalResidual);
-                if (scope.profile) printProfile(perf.solverName, stats);
-                return perf;
+            if (perf.checkConvergence(controls_.tolerance, controls_.relTol)) return finish(true);
+            // As in the CPU solvers, maxIter ends the solve and the run goes on.
+            const int left = controls_.maxIter - perf.nIterations;
+            if (left <= 0) return finish(false);
+            // Corrections cut short by maxIter, the inner limit or a BiCG restart are ordinary restarts. One that
+            // met its FP32 target without lowering the FP64 residual shows the limit of the refinement.
+            if (reached) {
+                ++full;
+                stalled = perf.finalResidual > 0.9 * previous ? stalled + 1 : 0;
             }
-            stalled = outer && perf.finalResidual > 0.9 * previous ? stalled + 1 : 0;
-            // A million-cell cavity needs more than 2000 steps in one correction.
-            // The dictionary maxIter still bounds the whole solve.
-            const int limit = std::min<int>(5000, controls_.maxIter - perf.nIterations);
-            if (stalled >= 2 || outer >= 16 || limit <= 0) {
-                const char* reason = stalled >= 2 ? "stagnation" : limit <= 0 ? "maxIter" : "outer limit";
-                throw std::runtime_error(std::string("Metal refinement: ") + reason + " after " +
+            if (stalled >= 2 || full >= 16)
+                throw std::runtime_error(std::string("Metal refinement: ") +
+                                         (stalled >= 2 ? "stagnation" : "correction limit") + " after " +
                                          std::to_string(outer) + " corrections: " + perf.str(12));
-            }
+            // A million-cell cavity needs more than 2000 steps in one correction.
+            const int limit = std::min(5000, left);
             if (constant) norm = constant->remove(n, sign, solution, res, norm);
+            // The shift alone solves a system whose solution is uniform.
+            if (!(norm > 0)) {
+                perf.finalResidual = 0;
+                return finish(true);
+            }
             // Scale before casting so late corrections do not underflow in r.r.
-            if (!(norm > 0)) throw std::runtime_error("Zero residual with unmet tolerance");
             parallel_for(n, [=](label i) { rhs[i] = sign * res[i] / norm; });
             // Do not solve past the requested residual. The margin covers the
             // different norms (L2 in the correction, L1 outside). Far from it,
@@ -660,8 +665,8 @@ SolverPerformance MetalLinearSolver::solve(const LduMatrix& A, Span<scalar> x, S
             const int steps = method.singleGroup(n) ? gpu.dispatch(n, limit)
                                                     : gpu.dispatchMulti(n, limit, method.mode, colors, method.precon,
                                                                         controls_.nVcycles, outer == 0, reduction);
+            reached = steps < limit && !(method.mode == Context::BiCG && steps == bicgRestart);
             if (!outer) ++stats.gpuSystems;
-            stats.peakInner = std::max(stats.peakInner, steps);
             ++stats.corrections;
             stats.iterations += steps;
             perf.nIterations += steps;

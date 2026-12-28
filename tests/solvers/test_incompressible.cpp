@@ -39,9 +39,10 @@ struct FlowFields {
 };
 
 // With a deck, writes a side x side case there for metal_cpu_threads.py instead
-// of running it.
+// of running it. With refused, the entries must stop the run.
 FlowFields testCavity(const std::string& preconditioner = "DIC", const std::string& solverName = "DICPCG",
-                      int side = 20, int steps = 20, const std::string& deck = {}) {
+                      int side = 20, int steps = 20, const std::string& deck = {},
+                      const std::string& velocity = "smoothSolver; smoother symGaussSeidel", bool refused = false) {
     const bool benchmark = !deck.empty();
     TempDir dir("cavity");
     const std::string c = dir.str();
@@ -69,15 +70,15 @@ FlowFields testCavity(const std::string& preconditioner = "DIC", const std::stri
                   "interpolationSchemes { default linear; }\nsnGradSchemes { default orthogonal; }\n");
     const bool dp64 = vela::test::tol(1, 0) == 1;
     const std::string tol = benchmark ? "1e-9" : dp64 ? "1e-13" : "1e-6";
-    const std::string method = solverName == "MetalPCG" ? "MetalPCG" : "PCG";
+    const std::string method = solverName.find("MetalPCG") != std::string::npos ? "MetalPCG" : "PCG";
     const std::string maxIter = benchmark ? "20000" : dp64 ? "5000" : "300";
     writeText(c + "/system/fvSolution",
               header("dictionary", "system", "fvSolution") + "solvers\n{\n    p { solver " + method +
                   "; preconditioner " + preconditioner + "; tolerance " + tol + "; relTol 0; maxIter " + maxIter +
                   "; }\n"
                   "    pFinal { $p; }\n"
-                  "    \"U|UFinal\" { solver smoothSolver; smoother symGaussSeidel; tolerance " +
-                  tol + "; relTol 0; maxIter " + maxIter +
+                  "    \"U|UFinal\" { solver " +
+                  velocity + "; tolerance " + tol + "; relTol 0; maxIter " + maxIter +
                   "; }\n}\n"
                   "PIMPLE { nOuterCorrectors 1; nCorrectors 2; nNonOrthogonalCorrectors 0; pRefCell 0; "
                   "pRefValue 0; }\n");
@@ -97,6 +98,18 @@ FlowFields testCavity(const std::string& preconditioner = "DIC", const std::stri
     std::ostringstream log;
     if (benchmark) {
         std::filesystem::copy(c, deck, std::filesystem::copy_options::recursive);
+        return {};
+    }
+    if (refused) {
+        bool stopped = false;
+        try {
+            solvers::PimpleSolver s(c, log);
+            stopped = s.run() != 0;
+        } catch (const std::exception& e) {
+            std::printf("refused: %s\n", e.what());
+            stopped = true;
+        }
+        CHECK(stopped);
         return {};
     }
     solvers::PimpleSolver s(c, log);
@@ -269,13 +282,27 @@ int main([[maybe_unused]] int argc, [[maybe_unused]] char** argv) {
     } else {
         const auto cpu = testCavity("diagonal", "diagonalPCG");
         linalg::MetalStats stats;
-        stats.snapshot = "cavity_pressure.txt";
         linalg::metalStats = &stats;
         const auto metal = testCavity("diagonal", "MetalPCG");
         linalg::metalStats = nullptr;
         CHECK(stats.systems == 40);
         CHECK(stats.gpuSystems == stats.systems);
         compare(cpu, metal, stats, true);
+        // The recommended entries on a closed domain: multigrid for the nearly singular pressure, DILU for U.
+        const std::string dilu = "PBiCGStab; preconditioner DILU";
+        const auto reference = testCavity("GAMG", "GAMGPCG", 20, 20, {}, dilu);
+        linalg::MetalStats both;
+        linalg::metalStats = &both;
+        const auto gpu = testCavity("GAMG", "GAMGMetalPCG", 20, 20, {}, "Metal" + dilu);
+        linalg::metalStats = nullptr;
+        CHECK(both.systems > 40);
+        CHECK(both.levels > 1);
+        compare(reference, gpu, both, true);
+        // Entries the Metal solvers do not support stop the run.
+        testCavity("diagonal", "MetalPCG", 20, 1, {}, "MetalPCG; preconditioner diagonal", true);
+        testCavity("diagonal; minIter 1", "MetalPCG", 20, 1, {}, dilu, true);
+        testCavity("GAMG; metalCoarseScale 3", "MetalPCG", 20, 1, {}, dilu, true);
+        testCavity("GAMG", "MetalPCG", 20, 1, {}, "MetalSmoothSolver; smoother GaussSeidel; nSweeps 2", true);
     }
 #else
     testCavity();
