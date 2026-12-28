@@ -96,6 +96,8 @@ more, as they do between any two linear solvers.
 
 ## Performance
 
+### Against VelaCFD's CPU backend
+
 Wall time in seconds, including start-up and output. Median of three runs on one Apple M5 Pro (5 performance and 10
 efficiency cores, 16 GPU cores, 24 GB) in December 2026. The CPU column is the faster of 5 and 8 threads (5 for the
 cavity), with GAMG-preconditioned PCG and DILU-preconditioned PBiCGStab. Metal used 5 CPU threads. All flows are laminar.
@@ -115,14 +117,50 @@ The cavity was solved to 1e-9 with `relTol 0`, the other cases to 1e-8 with `rel
 depends on how much of the run is spent in the linear solvers, so expect less with loose tolerances, and none on small
 meshes: a 4,096-cell cavity ran faster on the CPU.
 
-These are short runs on one machine. Measure your own case before relying on them. To repeat the comparison:
+### Against OpenFOAM with MPI
+
+VelaCFD's CPU backend stops scaling at about 5 threads, so it is not the fastest way to use a Mac's CPU. This table
+compares with OpenFOAM v2606 on 12 MPI ranks, the fastest count tried in most cases, with the same meshes, schemes,
+tolerances and step counts. Median of three runs, alternating with the Metal runs. Each column is the best configuration
+measured: for OpenFOAM two of GAMG, GAMG-preconditioned PCG and their smoothers, for Metal 5 or 8 CPU threads.
+
+| Case | Cells | OpenFOAM, 12 ranks | Metal | Faster |
+|---|---:|---:|---:|---|
+| Backward-facing step | 110,025 | 0.61 | 0.81 | OpenFOAM, 1.3x |
+| | 990,225 | 4.19 | 5.02 | OpenFOAM, 1.2x |
+| Skewed cavity | 262,144 | 2.39 | 2.23 | Metal, 1.1x |
+| | 1,000,000 | 13.20 | 8.07 | Metal, 1.6x |
+| snappyHexMesh duct | 365,141 | 1.76 | 2.69 | OpenFOAM, 1.5x |
+| | 917,764 | 4.56 | 6.19 | OpenFOAM, 1.4x |
+| 2D cavity, solved to 1e-9 | 1,000,000 | 77.0 | 9.24 | Metal, 8.3x |
+
+The pattern follows the share of the pressure solve. Metal wins when it dominates: closed domains and tight tolerances.
+With loose tolerances, matrix assembly on VelaCFD's CPU backend takes most of the run, and OpenFOAM's MPI ranks do that
+faster.
+
+- OpenFOAM ran in Docker's Linux virtual machine. A native macOS build was not measured and may be faster.
+- The times exclude `decomposePar` and `reconstructPar`, and include start-up and output.
+- OpenFOAM's cavity runs varied from 45 to 104 s. Its GAMG-preconditioned PCG stalled there, so plain GAMG was used.
+
+With every system solved to 1e-9, the final fields agreed with OpenFOAM's to 3.4e-8 (U) and 6.1e-8 (p) in relative L2
+norm on the 110k to 365k-cell cases.
+
+### Repeating the measurements
+
+These are short runs on one machine. Measure your own case before relying on them.
 
 ```bash
 cd build-metal
 python3 -B ../tests/solvers/metal_mesh_suite.py make CASES_DIR OPENFOAM_IMAGE      # meshes, needs Docker
 python3 -B ../tests/solvers/metal_mesh_suite.py run CASES_DIR RUN_DIR 3 step1m,skew1m,snappy1m cpu:5 cpu:8 metal:5
+python3 -B ../tests/solvers/openfoam_mpi.py CASES_DIR OPENFOAM_IMAGE 3 step1m,snappy1m pcg:12 sym:12 mix:12
 python3 -B ../tests/solvers/metal_cpu_threads.py CAVITY_DIR 1000 20 3 cpu:5 metal:5
 ```
+
+## Related work
+
+[openfoam-metal-solver](https://github.com/andrewcoyle1/openfoam-metal-solver) is a plugin that adds a Metal PCG solver
+and a coloured Gauss-Seidel GAMG smoother to OpenFOAM 11. It is independent of this project.
 
 ## Implementation
 
