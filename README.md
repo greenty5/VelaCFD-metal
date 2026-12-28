@@ -3,10 +3,11 @@
 > **Unofficial, modified version of [VelaCFD](https://github.com/OmarZaki96/VelaCFD) by OmarZaki96**, not affiliated
 > with or endorsed by the original project. It adds experimental Metal linear solvers for pressure and velocity on
 > Apple Silicon Macs, and fixes coded boundary conditions on case-insensitive macOS volumes. On an Apple M5 Pro, six
-> short laminar cases at ordinary tolerances took 18-55% less time than **VelaCFD's own** CPU backend in its fastest
-> measured setting, and a 2D cavity solved to 1e-9 about 80% less. Against OpenFOAM v2606 on 12 MPI ranks in Docker the results
-> are mixed: of seven cases, OpenFOAM was 1.2-1.5x faster in three, Metal was 1.4x and 5.3x faster in two closed
-> cavities, and two were about equal. See **[docs/metal.md](docs/metal.md)** for building, limitations and measurements.
+> short laminar cases at ordinary tolerances took 26-59% less time than **VelaCFD's own** CPU backend in its fastest
+> measured setting, and a 2D cavity solved to 1e-9 about 80% less. Against OpenFOAM v2606 on 12 MPI ranks in Docker the
+> results are mixed: of seven cases, OpenFOAM was 1.1-1.4x faster in three, Metal was 1.2x, 1.7x and 6.3x faster in
+> three closed cavities, and one was about equal. See **[docs/metal.md](docs/metal.md)** for building, limitations and
+> measurements.
 >
 > **Noncommercial use only**, under the original [PolyForm Noncommercial License 1.0.0](LICENSE.md). Report problems
 > with the Metal solvers here, not to the original project. Apart from one build option and a removed CI badge, the

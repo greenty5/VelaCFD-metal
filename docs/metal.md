@@ -18,9 +18,11 @@ Coupled patches (`cyclic`, `cyclicAMI`, processor), overset meshes, coupled velo
 supported. The run then stops with an error. There is no automatic fallback to the CPU: change the entry in
 `fvSolution` instead.
 
-A solve that reaches `maxIter` returns unconverged and the run continues, as with the CPU solvers. The run stops when
-the single-precision corrections can no longer lower the double-precision residual: a breakdown of the Krylov method,
-two corrections in a row that reach their own target and lower the residual by less than 10%, or 16 such corrections.
+A solve that reaches `maxIter` returns unconverged and the run continues, as with the CPU solvers. So does one that
+stagnates below the rounding error of the double-precision residual: on fine meshes a tolerance such as 1e-9 can be out
+of reach, for the CPU solvers as well. Otherwise the run stops when the single-precision corrections no longer lower the
+residual: a breakdown of the Krylov method, two corrections in a row that reach their own target and lower the residual
+by less than 10%, or 16 corrections that reach it.
 One correction runs at most 5000 iterations before the residual is recomputed in double precision, and `MetalPBiCG`
 restarts every 48.
 
@@ -65,7 +67,7 @@ solvers
     U
     {
         solver          MetalPBiCGStab;
-        preconditioner  DILU;
+        preconditioner  diagonal;
         tolerance       1e-8;
         relTol          0.1;
         maxIter         20000;
@@ -84,9 +86,13 @@ class, `sysctl -n hw.perflevel0.physicalcpu`: 5 on the M5 Pro, where 10 threads 
 | Solver | Field | `preconditioner` |
 |---|---|---|
 | `MetalPCG` | `p` | `GAMG` (recommended), `DIC`, `diagonal` |
-| `MetalPBiCGStab` | `U` | `DILU` (recommended), `diagonal` |
-| `MetalPBiCG` | `U` | `DILU`, `diagonal` |
+| `MetalPBiCGStab` | `U` | `diagonal` (recommended), `DILU` |
+| `MetalPBiCG` | `U` | `diagonal`, `DILU` |
 | `MetalSmoothSolver` | `U` | none; `smoother` is `GaussSeidel` or `symGaussSeidel`, `nSweeps` is 1 |
+
+For `U`, DILU needs about half the iterations of the diagonal, but each one costs more because its sweeps run one cell
+colour after the other. The diagonal was as fast or faster on every case below, most of all on snappyHexMesh meshes. Try
+DILU if the diagonal needs many times more iterations, as with large time steps.
 
 `metalCoarseScale` (default 1.5, greater than 0 and at most 2) in the `p` entry scales the coarse-grid corrections of
 the GAMG preconditioner. In single runs during development, values from 1.35 to 1.65 gave times within about 7% of each
@@ -101,46 +107,48 @@ precision, and the CPU adds it to the solution and recomputes the residual in do
 on that residual with OpenFOAM's normalisation, so `tolerance` and `relTol` keep their meaning.
 
 With every system solved to 1e-9, the final fields of three cases (110k to 365k cells) differed from the CPU solvers'
-by at most 7.4e-9 (U) and 1.9e-8 (p) in relative L2 norm. With looser tolerances, unconverged intermediate fields differ
+by at most 8.3e-9 (U) and 1.4e-8 (p) in relative L2 norm. With looser tolerances, unconverged intermediate fields differ
 more, as they do between any two linear solvers.
 
 ## Performance
 
 Wall time in seconds, including start-up and output, on one Apple M5 Pro (5 super and 10 performance cores, 16 GPU cores,
-24 GB, macOS 27.3) in December 2026. Median of three runs, one at a time, with the programs alternating. Each column is
-the fastest configuration measured. All flows are laminar.
+24 GB, macOS 27.3) in December 2026. Runs were made one at a time, with the programs alternating. Metal is the median of
+three runs. The references are medians of three to six, from two sessions on the same day. Each column is the fastest configuration
+measured. All flows are laminar.
 
 | Case | Cells | VelaCFD CPU | OpenFOAM MPI | Metal | Time saved over CPU | Against OpenFOAM |
 |---|---:|---:|---:|---:|---:|---|
-| Backward-facing step (refined pitzDaily), 30 SIMPLEC iterations | 110,025 | 1.25 | 0.66 | 0.81 | 36% | OpenFOAM 1.2x faster |
-| | 990,225 | 11.13 | 4.74 | 4.98 | 55% | about equal |
-| Cubic cavity skewed by 35 degrees, 20 PIMPLE steps | 262,144 | 3.42 | 2.34 | 2.18 | 36% | about equal |
-| | 1,000,000 | 13.76 | 11.51 | 8.04 | 42% | Metal 1.4x faster |
-| Duct with a sphere and a cylinder (snappyHexMesh), 30 SIMPLEC iterations | 365,141 | 3.62 | 1.77 | 2.67 | 26% | OpenFOAM 1.5x faster |
-| | 917,764 | 7.58 | 4.53 | 6.23 | 18% | OpenFOAM 1.4x faster |
-| 2D cavity solved to 1e-9, 20 PIMPLE steps | 99,856 | 5.52 | - | 1.17 | 79% | not measured |
-| | 1,000,000 | 54.65 | 50.0 | 9.47 | 83% | Metal 5.3x faster |
+| Backward-facing step (refined pitzDaily), 30 SIMPLEC iterations | 110,025 | 1.30 | 0.66 | 0.80 | 38% | OpenFOAM 1.2x faster |
+| | 990,225 | 11.40 | 4.79 | 4.70 | 59% | about equal |
+| Cubic cavity skewed by 35 degrees, 20 PIMPLE steps | 262,144 | 3.45 | 2.37 | 1.97 | 43% | Metal 1.2x faster |
+| | 1,000,000 | 13.89 | 12.30 | 7.45 | 46% | Metal 1.7x faster |
+| Duct with a sphere and a cylinder (snappyHexMesh), 30 SIMPLEC iterations | 365,141 | 3.52 | 1.79 | 2.43 | 31% | OpenFOAM 1.4x faster |
+| | 917,764 | 7.32 | 4.73 | 5.41 | 26% | OpenFOAM 1.1x faster |
+| 2D cavity solved to 1e-9, 20 PIMPLE steps | 99,856 | 5.25 | - | 1.12 | 79% | not measured |
+| | 1,000,000 | 54.35 | 56.3 | 8.93 | 84% | Metal 6.3x faster |
 
 - **Tolerances.** The 2D cavity was solved to 1e-9 with `relTol 0`. The others were solved to 1e-8 with `relTol` 0.01 (p)
   and 0.1 (U), and 0 in the final corrector of each PIMPLE step. The programs used the same meshes, schemes, tolerances
   and step counts, but different linear solvers, so their iteration counts differ.
-- **VelaCFD CPU** is the faster of 5 and 8 threads, with `GAMG` for p and DILU-preconditioned PBiCGStab for U. On the 2D
-  cavity, GAMG-preconditioned PCG was faster and is shown, at 5 threads.
+- **VelaCFD CPU** is the faster of 5 and 8 threads, with `GAMG` for p and PBiCGStab for U, preconditioned by
+  DILU, or by the diagonal on the snappyHexMesh meshes, where that was faster. On the 2D cavity, GAMG-preconditioned PCG
+  was faster and is shown, at 5 threads.
 - **OpenFOAM** is v2606 in Docker's Linux virtual machine, which had all 15 cores, on 12 ranks: the fastest of four
   configurations, two with GAMG and two with GAMG-preconditioned PCG for p. On the 2D cavity, nine configurations on 5 to
-  12 ranks were tried once and the two fastest repeated. A native macOS build was not measured and may be faster. The times exclude
-  `decomposePar`.
+  12 ranks were tried once and the best ones repeated. A native macOS build was not measured and may be faster. The
+  times exclude `decomposePar`.
 - **Metal** is the faster of 5 and 8 CPU threads, with the entries recommended above.
-- **Spread.** OpenFOAM's iteration counts changed from run to run for the same input. Its 2D cavity runs took 39 to
-  54 s, so that ratio lies between 3.9 and 5.7. On the skewed cavity with 1,000,000 cells it lies between 1.3 and 1.6.
-  GAMG-preconditioned PCG did not converge in OpenFOAM on the 2D cavity.
+- **Spread.** OpenFOAM's iteration counts and times changed from run to run for the same input. The ratio to Metal
+  ranged from 0.9 to 1.6 on the large backward-facing step, from 1.4 to 2.0 on the large skewed cavity and from 4.3 to
+  7.9 on the 2D cavity. GAMG-preconditioned PCG did not converge in OpenFOAM on the 2D cavity.
 
 Metal gains most when the pressure solve dominates: closed domains and tight tolerances. The GPU was busy for 60% of the
-run on the large 2D cavity, but only for 23% to 39% on the six other meshes. The rest is CPU work such as discretisation,
+run on the large 2D cavity, but only for 20% to 39% on the six other meshes. The rest is CPU work such as discretisation,
 matrix assembly, multigrid setup and double-precision residuals, which more GPU speed cannot shorten. Expect no gain on
 small meshes: in an earlier version, a 4,096-cell cavity ran faster on the CPU.
 
-With every system solved to 1e-9, the final Metal fields agreed with OpenFOAM's to 1.3e-8 (U) and 2.9e-8 (p) in relative
+With every system solved to 1e-9, the final Metal fields agreed with OpenFOAM's to 1.3e-8 (U) and 8.7e-8 (p) in relative
 L2 norm on the 110k, 262k and 365k-cell cases.
 
 ### Repeating the measurements
@@ -151,7 +159,7 @@ with OpenFOAM under `/usr/lib/openfoam` and `python3`.
 ```bash
 cd build-metal
 python3 -B ../tests/solvers/metal_mesh_suite.py make CASES_DIR OPENFOAM_IMAGE
-python3 -B ../tests/solvers/metal_mesh_suite.py run CASES_DIR RUN_DIR 3 step1m,skew1m,snappy1m gamg:5 gamg:8 metal:5 metal:8
+python3 -B ../tests/solvers/metal_mesh_suite.py run CASES_DIR RUN_DIR 3 step1m,skew1m,snappy1m gamg:8 gamg:8:U.preconditioner=diagonal metal:8
 python3 -B ../tests/solvers/openfoam_mpi.py CASES_DIR OPENFOAM_IMAGE 3 step1m,skew1m,snappy1m gamg:12 mix:12 pcg:12 sym:12
 python3 -B ../tests/solvers/metal_cpu_threads.py CAVITY_DIR 1000 20 3 cpu:5 gamg:5 metal:5 metal:8
 SUITE_TIGHT=1 python3 -B ../tests/solvers/openfoam_mpi.py CAVITY_DIR OPENFOAM_IMAGE 3 template symmix:12 mix:8
