@@ -1,6 +1,6 @@
 # Metal linear solvers on macOS
 
-This page and the Metal solvers belong to gpu_cfd, an unofficial modified version. They are not part of the original VelaCFD.
+This page and the Metal solvers belong to VelaCFD-metal, an unofficial modified version. They are not part of the original VelaCFD.
 
 Experimental. On Apple Silicon Macs, the linear systems for pressure and velocity can be solved on the GPU with Metal.
 Everything else (discretisation, matrix assembly, boundary conditions, output) runs on the CPU backend. This page covers

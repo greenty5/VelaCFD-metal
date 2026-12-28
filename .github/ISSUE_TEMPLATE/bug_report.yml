@@ -6,7 +6,7 @@ body:
   - type: markdown
     attributes:
       value: |
-        This is gpu_cfd, an unofficial version of VelaCFD with Metal solvers for macOS. Please search existing issues first.
+        This is VelaCFD-metal, an unofficial version of VelaCFD with Metal solvers for macOS. Please search existing issues first.
         For wrong numerical results, a comparison with OpenFOAM on the same case is very helpful.
   - type: textarea
     id: what-happened

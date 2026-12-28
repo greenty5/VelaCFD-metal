@@ -1,4 +1,4 @@
-# gpu_cfd: VelaCFD with Metal solvers for macOS (unofficial)
+# VelaCFD-metal: VelaCFD with Metal solvers for macOS (unofficial)
 
 > **Unofficial, modified version of [VelaCFD](https://github.com/OmarZaki96/VelaCFD) by OmarZaki96**, not affiliated
 > with or endorsed by the original project. It adds experimental Metal linear solvers for pressure and velocity on
