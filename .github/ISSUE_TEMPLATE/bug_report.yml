@@ -6,7 +6,7 @@ body:
   - type: markdown
     attributes:
       value: |
-        Thanks for reporting a problem. Please search existing issues first.
+        This is an unofficial fork of VelaCFD with Metal solvers for macOS. Please search existing issues first.
         For wrong numerical results, a comparison with OpenFOAM on the same case is very helpful.
   - type: textarea
     id: what-happened
@@ -42,15 +42,15 @@ body:
   - type: input
     id: gpu
     attributes:
-      label: GPU, driver and CUDA version
-      placeholder: RTX 4090, driver 560.35, CUDA 12.6
+      label: Mac model or GPU
+      placeholder: MacBook Pro, M5 Pro, 16 GPU cores
     validations:
       required: true
   - type: input
     id: os
     attributes:
       label: OS and compiler
-      placeholder: Ubuntu 24.04, GCC 13
+      placeholder: macOS 27.3, Apple clang 21
   - type: input
     id: openfoam
     attributes:

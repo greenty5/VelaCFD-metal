@@ -1,8 +1,11 @@
 blank_issues_enabled: false
 contact_links:
-  - name: Report a security vulnerability
+  - name: Problems without the Metal solvers (original project)
+    url: https://github.com/OmarZaki96/VelaCFD/issues
+    about: This is an unofficial fork. Report a problem there only if you see it in the original VelaCFD.
+  - name: Security vulnerability in the original project
     url: https://github.com/OmarZaki96/VelaCFD/security/advisories/new
     about: Please report security issues privately, not as public issues.
-  - name: Commercial licensing
+  - name: Commercial licensing (original project)
     url: https://github.com/OmarZaki96/VelaCFD/blob/main/COMMERCIAL.md
-    about: How to request a commercial license.
+    about: The original author licenses VelaCFD. This does not cover the Metal additions of this fork.
