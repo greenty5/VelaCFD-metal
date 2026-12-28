@@ -288,16 +288,18 @@ int main([[maybe_unused]] int argc, [[maybe_unused]] char** argv) {
         CHECK(stats.systems == 40);
         CHECK(stats.gpuSystems == stats.systems);
         compare(cpu, metal, stats, true);
-        // The recommended entries on a closed domain: multigrid for the nearly singular pressure, DILU for U.
+        // GAMG for the nearly singular pressure of a closed domain, with both preconditioners for U.
         const std::string dilu = "PBiCGStab; preconditioner DILU";
         const auto reference = testCavity("GAMG", "GAMGPCG", 20, 20, {}, dilu);
-        linalg::MetalStats both;
-        linalg::metalStats = &both;
-        const auto gpu = testCavity("GAMG", "GAMGMetalPCG", 20, 20, {}, "Metal" + dilu);
-        linalg::metalStats = nullptr;
-        CHECK(both.systems > 40);
-        CHECK(both.levels > 1);
-        compare(reference, gpu, both, true);
+        for (const std::string& velocity : {dilu, std::string("PBiCGStab; preconditioner diagonal")}) {
+            linalg::MetalStats both;
+            linalg::metalStats = &both;
+            const auto gpu = testCavity("GAMG", "GAMGMetalPCG", 20, 20, {}, "Metal" + velocity);
+            linalg::metalStats = nullptr;
+            CHECK(both.systems > 40);
+            CHECK(both.levels > 1);
+            compare(reference, gpu, both, true);
+        }
         // Entries the Metal solvers do not support stop the run.
         testCavity("diagonal", "MetalPCG", 20, 1, {}, "MetalPCG; preconditioner diagonal", true);
         testCavity("diagonal; minIter 1", "MetalPCG", 20, 1, {}, dilu, true);

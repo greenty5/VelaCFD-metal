@@ -3,6 +3,7 @@
 #include "vela/linalg/gamg.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <cstdlib>
@@ -1515,6 +1516,8 @@ GAMGHierarchy::AgglomerationCache& GAMGHierarchy::agglomerationCache() {
 }
 
 void GAMGHierarchy::agglomerate(const LduMatrix& A) {
+    static std::atomic<std::uint64_t> agglomerations{0};
+    mapsId_ = ++agglomerations;
     levels_.clear();
     sharedLevels_.reset();
     agglomerated_ = false;
@@ -1837,7 +1840,7 @@ void GAMGHierarchy::finishLevels() {
     for (auto& g : graphs_) g = std::make_unique<CapturedGraph>();
 }
 
-void GAMGHierarchy::update(const LduMatrix& A) {
+void GAMGHierarchy::updateLevels(const LduMatrix& A) {
     if (!fineAddr_ || &A.addressing() != fineAddr_ || A.addressing().id() != fineId_ || levels_.empty()) {
         agglomerate(A);
     }
@@ -1890,6 +1893,17 @@ void GAMGHierarchy::update(const LduMatrix& A) {
         }
     }
     if (fused.n > 0) galerkinUpdateFused(fused);
+}
+
+void GAMGHierarchy::updateMatrices(const LduMatrix& A) {
+    updateLevels(A);
+    for (label l = 0; l < nLevels(); ++l) matrix(l).cacheRowValues();
+    updateCoarsest();
+}
+
+void GAMGHierarchy::update(const LduMatrix& A) {
+    updateLevels(A);
+    const label nL = nLevels();
     // Row-ordered coefficients for the levels swept with separate kernels
     // (fused levels are small enough to stay in cache).
     // Levels smoothed by DIC alone never read the colour-ordered copy (it

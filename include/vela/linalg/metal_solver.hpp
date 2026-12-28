@@ -3,6 +3,7 @@
 #pragma once
 
 #include <memory>
+#include <vector>
 
 #include "vela/linalg/solver.hpp"
 
@@ -34,8 +35,13 @@ class MetalLinearSolver final : public LinearSolver {
 public:
     using LinearSolver::LinearSolver;
     SolverPerformance solve(const LduMatrix&, Span<scalar>, Span<const scalar>) override;
+    // Uploads the off-diagonal coefficients once for all components.
+    std::vector<SolverPerformance> solveComponents(LduMatrix&, const std::vector<Span<const scalar>>&,
+                                                   const std::vector<Span<scalar>>&,
+                                                   const std::vector<Span<const scalar>>&) override;
 
 private:
+    bool sameOffDiagonals_ = false;  // as in the previous solve
     std::shared_ptr<class GAMGHierarchy> gamg_;
 };
 

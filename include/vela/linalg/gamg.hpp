@@ -52,6 +52,9 @@ public:
     // Agglomerate (first call, or when the addressing changes) and update
     // all coarse matrices from A.
     void update(const LduMatrix& A);
+    // As update, but only what cycleView shows: no data for the sweeps of
+    // vcycle, which needs a full update again.
+    void updateMatrices(const LduMatrix& A);
     // As update, for an A whose off-diagonal coefficients are unchanged
     // since the last update (only its diagonal differs, as between the
     // components of a vector equation): recomputes only the coarse
@@ -72,6 +75,9 @@ public:
         Span<const scalar> inverse;   // dense inverse of the coarsest level
     };
     CycleView cycleView(label level) const;
+    // Changes whenever the levels are agglomerated again: equal ids mean
+    // equal aggregates and level addressing.
+    std::uint64_t mapsId() const { return mapsId_; }
 
     label nLevels() const { return static_cast<label>(levels_.size()); }
     label nCells(label level) const;
@@ -103,6 +109,9 @@ private:
     struct AgglomerationCache;
     static AgglomerationCache& agglomerationCache();
     void agglomerate(const LduMatrix& A);
+    std::uint64_t mapsId_ = 0;
+    // Agglomeration if needed and the Galerkin sums of all levels.
+    void updateLevels(const LduMatrix& A);
     // Work vectors and fusion of the levels just built or shared.
     void finishLevels();
     // The shared coarse levels this hierarchy uses (keeps them alive).

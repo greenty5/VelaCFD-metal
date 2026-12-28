@@ -10,11 +10,13 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <limits>
 #include <stdexcept>
 #include <string>
 
 #include "metal_cycle.hpp"
 #include "vela/core/exec.hpp"
+#include "vela/linalg/vector_ops.hpp"
 
 namespace vela::linalg {
 namespace {
@@ -217,6 +219,10 @@ struct Context {
     id<MTLComputePipelineState> incomplete, multigrid;
     id<MTLBuffer> buffers[20] = {};
     MetalCycle cycle;
+    // LduAddressing::id() of the rows and of the colouring in the buffers, and
+    // the sign of the uploaded coefficients.
+    std::uint64_t rowsId = 0, coloringId = 0;
+    double sign = 0;
 
     Context() {
         if (!queue) throw std::runtime_error("Metal device or queue unavailable");
@@ -470,20 +476,28 @@ void requireSupported(const LduMatrix& A, const Method& method, const SolverCont
 }
 
 // Copy the matrix to the GPU in FP32, with the sign that makes its diagonal
-// positive. Returns the number of colours of the coloured sweeps.
-int upload(Context& gpu, const LduMatrix& A, const Method& method, double sign) {
+// positive. sameOffDiagonals: only the diagonal differs from the last upload.
+// Returns the number of colours of the coloured sweeps.
+int upload(Context& gpu, const LduMatrix& A, const Method& method, double sign, bool sameOffDiagonals) {
     const int n = A.nCells();
     const auto m = A.view();
     const int entries = m.addr.rowOffsets[n];
-    auto offsets = gpu.reserve<int>(0, n + 1);
-    auto cols = gpu.reserve<int>(1, entries);
-    auto values = gpu.reserve<float>(2, entries);
+    const auto id = A.addressing().id();
+    if (gpu.rowsId != id) {
+        gpu.rowsId = 0;
+        auto offsets = gpu.reserve<int>(0, n + 1);
+        auto cols = gpu.reserve<int>(1, entries);
+        parallel_for(n + 1, [=](label i) { offsets[i] = m.addr.rowOffsets[i]; });
+        parallel_for(entries, [=](label j) { cols[j] = m.addr.rowCols[j]; });
+        gpu.rowsId = id;
+    }
+    sameOffDiagonals = sameOffDiagonals && gpu.sign == sign;
+    gpu.sign = sign;
+    if (!sameOffDiagonals) {
+        auto values = gpu.reserve<float>(2, entries);
+        parallel_for(entries, [=](label j) { values[j] = sign * m.rowValues[j]; });
+    }
     auto diag = gpu.reserve<float>(3, n);
-    parallel_for(n + 1, [=](label i) { offsets[i] = m.addr.rowOffsets[i]; });
-    parallel_for(entries, [=](label j) {
-        cols[j] = m.addr.rowCols[j];
-        values[j] = sign * m.rowValues[j];
-    });
     const label invalid = parallel_sum<label>(n, [=](label i) {
         diag[i] = sign * m.diag[i];
         return label(!(diag[i] > 0) || !std::isfinite(diag[i]));
@@ -492,12 +506,18 @@ int upload(Context& gpu, const LduMatrix& A, const Method& method, double sign) 
     if (method.mode == Context::BiCG || method.incomplete()) {
         if (m.addr.rowWeights || A.addressing().hasInterfaces())
             throw std::invalid_argument("Metal transpose and incomplete factors require unweighted local LDU");
-        auto transpose = gpu.reserve<float>(15, entries);
-        parallel_for(entries, [=](label j) { transpose[j] = sign * m.offDiag(~m.addr.rowEntries[j]); });
+        if (!sameOffDiagonals) {
+            auto transpose = gpu.reserve<float>(15, entries);
+            parallel_for(entries, [=](label j) { transpose[j] = sign * m.offDiag(~m.addr.rowEntries[j]); });
+        }
     }
     if (!method.smoother() && !method.incomplete()) return 0;
-    const auto& coloring = method.incomplete() ? A.addressing().diluColoring() : A.addressing().coloring();
-    std::copy_n(coloring.color.data(), n, gpu.reserve<int>(16, n));
+    const auto& coloring = A.addressing().coloring();
+    if (gpu.coloringId != id) {
+        gpu.coloringId = 0;
+        std::copy_n(coloring.color.data(), n, gpu.reserve<int>(16, n));
+        gpu.coloringId = id;
+    }
     return coloring.nColors;
 }
 
@@ -548,6 +568,18 @@ public:
     }
 };
 
+// Bound of the L1 norm of the rounding errors in the FP64 residual b-Ax. A
+// residual below it cannot be lowered reliably by any solver.
+double residualNoise(const LduMatrix& A, Span<const scalar> x, Span<const scalar> b) {
+    const auto m = A.view();
+    return 0.5 * std::numeric_limits<scalar>::epsilon() * parallel_sum<scalar>(A.nCells(), [=](label i) {
+               const label first = m.addr.rowOffsets[i], end = m.addr.rowOffsets[i + 1];
+               scalar sum = std::abs(b[i]) + std::abs(m.diag[i] * x[i]);
+               for (label j = first; j < end; ++j) sum += std::abs(m.rowValues[j] * x[m.addr.rowCols[j]]);
+               return (end - first + 2) * sum;
+           });
+}
+
 void printProfile(const std::string& name, const MetalStats& s) {
     std::printf("MetalProfile %s levels=%d iterations=%d dispatches=%d precon=%d batches=%d gpu_s=%.9g encode_s=%.9g\n",
                 name.c_str(), s.levels, s.iterations, s.dispatches, s.preconditionerDispatches, s.batches, s.gpuSeconds,
@@ -572,6 +604,23 @@ struct StatsScope {
 
 }  // namespace
 
+std::vector<SolverPerformance> MetalLinearSolver::solveComponents(LduMatrix& A,
+                                                                  const std::vector<Span<const scalar>>& diags,
+                                                                  const std::vector<Span<scalar>>& xs,
+                                                                  const std::vector<Span<const scalar>>& bs) {
+    struct Reset {
+        bool& flag;
+        ~Reset() { flag = false; }
+    } reset{sameOffDiagonals_};
+    std::vector<SolverPerformance> perfs;
+    for (std::size_t d = 0; d < xs.size(); ++d) {
+        copy(A.diag(), diags[d]);
+        perfs.push_back(solve(A, xs[d], bs[d]));
+        sameOffDiagonals_ = true;
+    }
+    return perfs;
+}
+
 SolverPerformance MetalLinearSolver::solve(const LduMatrix& A, Span<scalar> x, Span<const scalar> b) {
     @autoreleasepool {
         const Method method(controls_);
@@ -583,7 +632,7 @@ SolverPerformance MetalLinearSolver::solve(const LduMatrix& A, Span<scalar> x, S
         stats.maxGroups = std::max(stats.maxGroups, method.singleGroup(n) ? 1 : (n - 1) / 256 + 1);
         A.cacheRowValues();
         const double sign = A.view().diag[0] > 0 ? 1 : -1;
-        const int colors = upload(gpu, A, method, sign);
+        const int colors = upload(gpu, A, method, sign, sameOffDiagonals_);
 
         Array<scalar> ax(n), tmp(n);
         if (stats.validateSpmv) {
@@ -601,7 +650,7 @@ SolverPerformance MetalLinearSolver::solve(const LduMatrix& A, Span<scalar> x, S
         if (method.gamg()) {
             if (!gamg_) gamg_ = GAMGHierarchy::shared(controls_);
             GAMGHierarchy::acquire(gamg_, A.addressing());
-            gamg_->update(A);
+            gamg_->updateMatrices(A);
             gpu.cycle.setup(gpu.device, *gamg_, controls_.metalCoarseScale, sign, gpu.buffers[0], gpu.buffers[1],
                             gpu.buffers[2], gpu.buffers[3]);
             stats.levels = gpu.cycle.levels();
@@ -642,6 +691,8 @@ SolverPerformance MetalLinearSolver::solve(const LduMatrix& A, Span<scalar> x, S
                 ++full;
                 stalled = perf.finalResidual > 0.9 * previous ? stalled + 1 : 0;
             }
+            // At the limit of FP64 the CPU solvers do not converge either.
+            if (stalled >= 2 && norm <= residualNoise(A, x, b)) return finish(false);
             if (stalled >= 2 || full >= 16)
                 throw std::runtime_error(std::string("Metal refinement: ") +
                                          (stalled >= 2 ? "stagnation" : "correction limit") + " after " +

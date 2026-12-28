@@ -9,6 +9,7 @@
 #include <utility>
 #include <vector>
 
+#include "vela/core/exec.hpp"
 #include "vela/linalg/gamg.hpp"
 
 namespace vela::linalg {
@@ -34,6 +35,7 @@ class MetalCycle {
     } params_{{}, 1};
     Buffer fineStarts_;
     int regular_ = 0;
+    std::uint64_t mapsId_ = 0;  // agglomeration whose maps and addressing the buffers hold
 
     template <class T>
     T* allocate(Buffer __strong& buf, int count) {
@@ -45,9 +47,9 @@ class MetalCycle {
 
     // Reuse the common four-neighbour pattern only after verifying each
     // column. A negative start denotes a regular row in the GAMG view only.
-    void markRows(Level& level, const LduMatrix& A) {
+    void markRows(const LduMatrix& A) {
         const auto addr = A.view().addr;
-        const int n = level.n;
+        const int n = A.nCells();
         int probe = n / 2;
         while (probe < n && addr.rowOffsets[probe + 1] - addr.rowOffsets[probe] != 4) ++probe;
         if (probe == n) return;
@@ -61,10 +63,7 @@ class MetalCycle {
             regular_ += same;
         }
         starts[n] = addr.rowOffsets[n];
-        if (regular_ >= n / 2)
-            level.offsets = fineStarts_;
-        else
-            regular_ = 0;
+        if (regular_ < n / 2) regular_ = 0;
     }
 
     // Compose the pairings from hierarchy level `from` to level `to`.
@@ -85,27 +84,31 @@ class MetalCycle {
         for (int c = 0; c < nFine; ++c) cells[fill[map[c]]++] = c;
     }
 
-    void setMatrix(Level& level, const LduMatrix& A, double sign) {
+    void setMatrix(Level& level, const LduMatrix& A, double sign, bool sameMaps) {
         const int n = level.n;
         const auto m = A.view();
         const int entries = m.addr.rowOffsets[n];
-        std::copy_n(m.addr.rowOffsets, n + 1, allocate<int>(level.offsets, n + 1));
-        std::copy_n(m.addr.rowCols, entries, allocate<int>(level.cols, entries));
+        if (!sameMaps) {
+            std::copy_n(m.addr.rowOffsets, n + 1, allocate<int>(level.offsets, n + 1));
+            std::copy_n(m.addr.rowCols, entries, allocate<int>(level.cols, entries));
+        }
         float* a = allocate<float>(level.values, entries);
         float* d = allocate<float>(level.diag, n);
-        for (int j = 0; j < entries; ++j) a[j] = sign * m.rowValues[j];
-        for (int j = 0; j < n; ++j) d[j] = sign * m.diag[j];
+        parallel_for(entries, [=](label j) { a[j] = sign * m.rowValues[j]; });
+        parallel_for(n, [=](label j) { d[j] = sign * m.diag[j]; });
     }
 
     static float gershgorin(const LduMatrix& A) {
         const auto m = A.view();
-        double bound = 0;
-        for (int c = 0; c < A.nCells(); ++c) {
-            double sum = 0;
-            for (int j = m.addr.rowOffsets[c]; j < m.addr.rowOffsets[c + 1]; ++j) sum += std::abs(m.rowValues[j]);
-            bound = std::max(bound, sum / std::abs(m.diag[c]));
-        }
-        return 1 + bound;
+        return 1 + parallel_max<double>(
+                       A.nCells(),
+                       [=](label c) {
+                           double sum = 0;
+                           for (int j = m.addr.rowOffsets[c]; j < m.addr.rowOffsets[c + 1]; ++j)
+                               sum += std::abs(m.rowValues[j]);
+                           return sum / std::abs(m.diag[c]);
+                       },
+                       0.0);
     }
 
 public:
@@ -118,7 +121,10 @@ public:
     void setup(id<MTLDevice> device, const GAMGHierarchy& hierarchy, double coarseScale, double sign,
                Buffer fineOffsets, Buffer fineCols, Buffer fineValues, Buffer fineDiag) {
         device_ = device;
-        regular_ = 0;
+        // Maps and addressing stay on the GPU until the mesh is agglomerated again.
+        const bool sameMaps = mapsId_ == hierarchy.mapsId();
+        mapsId_ = 0;
+        if (!sameMaps) regular_ = 0;
         params_.coarse = coarseScale;
         const int last = hierarchy.nLevels() - 1;
         std::vector<int> used{0};
@@ -132,7 +138,7 @@ public:
             if (k) {
                 allocate<float>(level.b, n);
                 allocate<float>(level.x, n);
-                setTransfer(level, levels_[k - 1].n, hierarchy, used[k - 1], used[k]);
+                if (!sameMaps) setTransfer(level, levels_[k - 1].n, hierarchy, used[k - 1], used[k]);
             }
             if (used[k] == last) {
                 if (!v.inverse.size()) throw std::runtime_error("Metal GAMG requires a dense coarsest solve");
@@ -145,15 +151,16 @@ public:
             v.matrix.cacheRowValues();
             level.bound = gershgorin(v.matrix);
             if (k) {
-                setMatrix(level, v.matrix, sign);
+                setMatrix(level, v.matrix, sign, sameMaps);
             } else {
-                level.offsets = fineOffsets;
+                if (n > 4096 && !sameMaps) markRows(v.matrix);
+                level.offsets = regular_ ? fineStarts_ : fineOffsets;
                 level.cols = fineCols;
                 level.values = fineValues;
                 level.diag = fineDiag;
-                if (n > 4096) markRows(level, v.matrix);
             }
         }
+        mapsId_ = hierarchy.mapsId();
     }
 
     // Two steps of the optimal fourth-kind Chebyshev polynomial (Lottes, 2022)

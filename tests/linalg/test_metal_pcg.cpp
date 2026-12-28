@@ -4,6 +4,7 @@
 // more partial sums than lanes in the last reduction group.
 #include <cmath>
 #include <cstdio>
+#include <thread>
 
 #include "linalg/linalg_test_util.hpp"
 #include "test_util.hpp"
@@ -140,6 +141,89 @@ void checkRestarts() {
     std::printf("MetalPBiCG restarts corrections=%d iterations=%d\n", stats.corrections, stats.iterations);
 }
 
+// At the rounding limit of FP64 the solve ends unconverged, without an error.
+void checkRoundingLimit() {
+    Model m(17, 0);
+    const int n = m.mesh.nCells;
+    std::vector<double> exact(n);
+    for (int i = 0; i < n; ++i) exact[i] = std::sin(0.17 * i);
+    Array<scalar> b(m.host.mul(exact)), x(std::vector<double>(n, 0));
+    auto c = controls("MetalPCG", "GAMG");
+    c.tolerance = 1e-30;
+    auto perf = makeSolver(c)->solve(m.A, x.span(), b.cspan());
+    CHECK(!perf.converged);
+    CHECK(perf.finalResidual < 1e-14);
+    CHECK(test::maxAbsDiff(exact, x.toHost()) <= 1e-12);
+}
+
+// What stays on the GPU between solves must follow the matrix: components
+// sharing off-diagonals, new coefficients on the same mesh, two solvers in
+// turn, and another mesh of the same size. Returns the iterations of the last
+// round.
+int checkReuse(std::initializer_list<int> rounds) {
+    int iterations = 0;
+    auto pressure = makeSolver(controls("MetalPCG", "GAMG"));
+    std::vector<std::unique_ptr<LinearSolver>> velocity;
+    for (const char* preconditioner : {"DILU", "diagonal"})
+        velocity.push_back(makeSolver(controls("MetalPBiCGStab", preconditioner)));
+    auto smoother = controls("MetalSmoothSolver", "none");
+    smoother.smoother = "GaussSeidel";
+    velocity.push_back(makeSolver(smoother));
+    const auto check = [](const Array<scalar>& x, const std::vector<double>& exact) {
+        CHECK(test::maxAbsDiff(exact, x.toHost()) <= 1e-7);
+    };
+    const auto meshA = makeBoxMesh(12, 12, 12), meshB = makeBoxMesh(8, 12, 18);
+    const auto addrA = LduAddressing::fromMesh(meshA), addrB = LduAddressing::fromMesh(meshB);
+    const int n = meshA.nCells;
+    std::vector<double> exact(n);
+    for (int i = 0; i < n; ++i) exact[i] = std::sin(0.17 * i);
+    for (int round : rounds) {
+        iterations = 0;
+        const bool first = round != 2;
+        const auto& mesh = first ? meshA : meshB;
+        const auto& addr = first ? addrA : addrB;
+        {
+            LduMatrix A(addr);
+            auto host = test::modelMatrix(mesh, true, 0, 1 + round);
+            // Finite-volume pressure matrices have a negative diagonal.
+            if (round % 2)
+                for (auto* values : {&host.diag, &host.upper, &host.lower})
+                    for (auto& v : *values) v = -v;
+            host.upload(A);
+            Array<scalar> b(host.mul(exact)), x(std::vector<double>(n, 0));
+            CHECK(pressure->solve(A, x.span(), b.cspan()).converged);
+            check(x, exact);
+        }
+        LduMatrix A(addr);
+        auto host = test::modelMatrix(mesh, true, 0.1 * (1 + round));
+        host.upload(A);
+        const auto diag = host.diag;
+        std::vector<Array<scalar>> diags, bs;
+        for (int d = 0; d < 3; ++d) {
+            for (int i = 0; i < n; ++i) host.diag[i] = diag[i] * (1 + 0.5 * d);
+            diags.emplace_back(host.diag);
+            bs.emplace_back(host.mul(exact));
+        }
+        for (auto& solver : velocity) {
+            std::vector<Array<scalar>> xs;
+            std::vector<Span<const scalar>> ds, sources;
+            std::vector<Span<scalar>> solutions;
+            for (int d = 0; d < 3; ++d) xs.emplace_back(std::vector<double>(n, 0));
+            for (int d = 0; d < 3; ++d) {
+                ds.push_back(diags[d].cspan());
+                sources.push_back(bs[d].cspan());
+                solutions.push_back(xs[d].span());
+            }
+            for (const auto& perf : solver->solveComponents(A, ds, solutions, sources)) {
+                CHECK(perf.converged);
+                iterations += perf.nIterations;
+            }
+            for (const auto& x : xs) check(x, exact);
+        }
+    }
+    return iterations;
+}
+
 void checkRefused(SolverControls c, double convection = 0) {
     Model m(8, convection);
     const int n = m.mesh.nCells;
@@ -168,6 +252,13 @@ int main() {
     checkUniform();
     checkMaxIter();
     checkRestarts();
+    checkRoundingLimit();
+    // A new thread starts with an empty GPU context.
+    const int reused = checkReuse({0, 1, 3, 2});
+    int fresh = 0;
+    std::thread([&] { fresh = checkReuse({2}); }).join();
+    std::printf("iterations with reused buffers=%d, fresh=%d\n", reused, fresh);
+    CHECK(reused == fresh);
     checkRefused(controls("MetalPCG", "FDIC"));
     checkRefused(controls("MetalPBiCGStab", "DIC"));
     checkRefused(controls("MetalPCG", "diagonal"), 0.15);  // asymmetric
