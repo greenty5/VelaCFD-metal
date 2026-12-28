@@ -1,5 +1,5 @@
 """Run in build/metal: python3 -B ../../tests/solvers/metal_gamg_tuning.py short fresh_dir
-Use 'long fresh_dir' for a 100-step run, 'compare ../../../metal_runs/dec28/sustain/opt fresh_dir/full' for comparison.
+Use 'long fresh_dir' for a 100-step run, 'compare baseline_dir/opt fresh_dir/full' for comparison.
 """
 import filecmp
 from pathlib import Path
