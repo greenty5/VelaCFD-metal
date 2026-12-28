@@ -1,10 +1,17 @@
+#!/usr/bin/env python3
+# VelaCFD - GPU-native finite-volume CFD
+# SPDX-License-Identifier: LicenseRef-PolyForm-Noncommercial-1.0.0
 """Metal and CPU solves beyond the orthogonal cavity: graded 2D step, skewed 3D cavity, snappyHexMesh 3D flow.
 Meshes (needs Docker with OpenFOAM): python3 -B metal_mesh_suite.py make CASES_DIR IMAGE [CASE...]
-Runs, from a build with OpenMP and Metal: python3 -B ../../tests/solvers/metal_mesh_suite.py run CASES_DIR
-    FRESH_DIR REPEATS CASE[,CASE...] MODE... > results.csv
-MODE is cpu:THREADS or metal:THREADS[:key=value...]. Upper-case keys are environment variables, others entries of
-the pressure solver, e.g. metal:5:metalCoarseScale=1.3.
+Runs, from the directory of a build with OpenMP and Metal: python3 -B ../tests/solvers/metal_mesh_suite.py run
+    CASES_DIR FRESH_DIR REPEATS CASE[,CASE...] MODE... > results.csv
+MODE is cpu:THREADS (GAMG-preconditioned PCG), gamg:THREADS (GAMG alone, on the CPU) or
+metal:THREADS[:key=value...]. U is solved by DILU-PBiCGStab in all of them. Upper-case keys are environment
+variables, others entries of the pressure solver, e.g. metal:5:metalCoarseScale=1.3.
 VELA=PATH runs another executable. SUITE_TIGHT=1 solves every system to 1e-9 with relTol 0.
+The field differences refer to the first MODE, or to the U and p files in SUITE_REFERENCE, a directory name in which
+{case} stands for the case, such as the fields kept by openfoam_mpi.py: fields/{case}_mix_12.
+loop_s excludes the output of the final fields. A status of maxIter marks a solve that used all its iterations.
 """
 import csv
 import os
@@ -23,6 +30,7 @@ TRANSIENT = ('ddtSchemes { default Euler; } gradSchemes { default Gauss linear; 
              'divSchemes { default none; div(phi,U) Gauss linear; div((nuEff*dev2(T(grad(U))))) Gauss linear; }\n')
 REST = ('laplacianSchemes { default Gauss linear %s; } interpolationSchemes { default linear; }\n'
         'snGradSchemes { default %s; }\n')
+MAX_ITER = 20000
 SIMPLE = ('SIMPLE { nNonOrthogonalCorrectors 0; consistent yes; }\n'
           'relaxationFactors { equations { U 0.9; ".*" 0.9; } }\n')
 
@@ -139,7 +147,7 @@ def make(root, image, names):
               'Mesh OK' if 'Mesh OK' in check else 'checkMesh reports problems', flush=True)
 
 
-def solution(case, metal, options):
+def solution(case, kind, options):
     tight = os.environ.get('SUITE_TIGHT') == '1'
     p = 'tolerance 1e-9; relTol 0;' if tight else 'tolerance 1e-8; relTol 0.01;'
     u = 'tolerance 1e-9; relTol 0;' if tight else 'tolerance 1e-8; relTol 0.1;'
@@ -147,10 +155,11 @@ def solution(case, metal, options):
     if entry['preconditioner'] != 'GAMG':
         entry = dict(preconditioner=entry['preconditioner'])
     keys = ' '.join(f'{k} {v};' for k, v in entry.items())
-    m = 'Metal' if metal else ''
+    m = 'Metal' if kind == 'metal' else ''
+    pressure = 'GAMG; smoother GaussSeidel;' if kind == 'gamg' else f'{m}PCG; {keys}'
     write(case/'system/fvSolution', 'dictionary',
-          f'solvers\n{{\n    p {{ solver {m}PCG; {keys} {p} maxIter 20000; }}\n    pFinal {{ $p; relTol 0; }}\n'
-          f'    U {{ solver {m}PBiCGStab; preconditioner DILU; {u} maxIter 20000; }}\n'
+          f'solvers\n{{\n    p {{ solver {pressure} {p} maxIter {MAX_ITER}; }}\n    pFinal {{ $p; relTol 0; }}\n'
+          f'    U {{ solver {m}PBiCGStab; preconditioner DILU; {u} maxIter {MAX_ITER}; }}\n'
           f'    UFinal {{ $U; relTol 0; }}\n}}\n'
           + (case/'system/algorithm').read_text())
 
@@ -161,9 +170,12 @@ def values(path):
     return list(map(float, data[match.end():].split(';', 1)[0].replace('(', ' ').replace(')', ' ').split()))
 
 
+def latest(case):
+    return max((d for d in case.iterdir() if re.fullmatch(r'[\d.e-]+', d.name)), key=lambda d: float(d.name))
+
+
 def difference(reference, case, name):
-    a, b = [values(max((d for d in c.iterdir() if re.fullmatch(r'[\d.e-]+', d.name)), key=lambda d: float(d.name))/name)
-            for c in (reference, case)]
+    a, b = values(reference/name), values(latest(case)/name)
     # Only the closed cavity leaves the pressure level free.
     x, y = (a[0], b[0]) if name == 'p' and 'pRefCell' in (case/'system/algorithm').read_text() else (0., 0.)
     return (sum(((u-x)-(v-y))**2 for u, v in zip(a, b))/sum((u-x)**2 for u in a))**0.5
@@ -175,7 +187,7 @@ def solve(source, case, mode):
     case.mkdir()
     for part in ('0', 'constant', 'system'):
         shutil.copytree(source/part, case/part, copy_function=os.link if part == 'constant' else shutil.copy2)
-    solution(case, kind == 'metal', options)
+    solution(case, kind, options)
     env = dict(os.environ, OMP_NUM_THREADS=threads, VELA_SOLVER_SELECTION='exact', VELA_PCG_GAMG='0')
     if kind == 'metal':
         env.update({k: v for k, v in options.items() if k.isupper()}, VELA_METAL_PROFILE='1')
@@ -190,7 +202,10 @@ def solve(source, case, mode):
                         text)
     ok = code == 0 and '\nEnd\n' in text
     loop = re.search(r'time steps? ([\d.]+) s|iterations? ([\d.]+) s', text)
-    row = dict(status='ok' if ok else (text.strip().splitlines() or [''])[-1][:80], wall_s=round(wall, 3),
+    status = 'ok' if ok else (text.strip().splitlines() or [''])[-1][:80]
+    if ok and any(int(s[3]) >= MAX_ITER for s in solves):
+        status = 'maxIter'
+    row = dict(status=status, wall_s=round(wall, 3),
                loop_s=float(next(filter(None, loop.groups()))) if loop else '',
                p_solves=sum(s[0] == 'p' for s in solves), p_iterations=sum(int(s[3]) for s in solves if s[0] == 'p'),
                U_iterations=sum(int(s[3]) for s in solves if s[0] != 'p'))
@@ -211,10 +226,12 @@ def run(cases, root, repeats, names, modes):
             for mode in modes[k:] + modes[:k]:
                 dirs[mode] = root/f"{name}_{re.sub('[:=/]', '_', mode)}_{trial}"
                 rows[mode] = dict(case=name, trial=trial, mode=mode, **solve(cases/name, dirs[mode], mode))
+            reference = os.environ.get('SUITE_REFERENCE')
+            reference = Path(reference.format(case=name)) if reference else latest(dirs[modes[0]])
             for mode in modes:
                 compare = not trial and rows[mode]['status'] == rows[modes[0]]['status'] == 'ok'
                 for field in ('U', 'p'):
-                    rows[mode][field+'_rel_L2'] = difference(dirs[modes[0]], dirs[mode], field) if compare else ''
+                    rows[mode][field+'_rel_L2'] = difference(reference, dirs[mode], field) if compare else ''
                 if out is None:
                     out = csv.DictWriter(sys.stdout, fieldnames=rows[mode].keys())
                     out.writeheader()

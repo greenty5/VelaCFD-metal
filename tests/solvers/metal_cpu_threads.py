@@ -1,10 +1,13 @@
+#!/usr/bin/env python3
+# VelaCFD - GPU-native finite-volume CFD
+# SPDX-License-Identifier: LicenseRef-PolyForm-Noncommercial-1.0.0
 """Compare Metal with single- and multi-threaded CPU solves on the lid-driven cavity.
-Run from a build with both OpenMP and Metal:
-python3 -B ../../tests/solvers/metal_cpu_threads.py FRESH_DIR SIDE STEPS REPEATS MODE... > results.csv
+Run from the directory of a build with both OpenMP and Metal:
+python3 -B ../tests/solvers/metal_cpu_threads.py FRESH_DIR SIDE STEPS REPEATS MODE... > results.csv
 MODE is cpu:THREADS (GAMG-PCG and DILU-PBiCGStab), gamg:THREADS (GAMG and symGaussSeidel) or
 metal:THREADS[:KEY=VALUE...] (host threads, entries of the pressure solver). The first MODE is the reference for the
-field differences.
-The time step keeps nu*dt/h^2 = 10: two pressure corrections diverge at 30 and above on 1000 x 1000 cells.
+field differences. FRESH_DIR/template is the case, which openfoam_mpi.py can run as well.
+The time step keeps nu*dt/h^2 = 10: with two pressure corrections, 1000 x 1000 cells diverged at 30 and at 100.
 """
 import csv
 import os
@@ -15,12 +18,11 @@ import subprocess
 import sys
 import time
 
-from metal_mesh_suite import values
+from metal_mesh_suite import latest, values
 
 
 def norm_difference(reference, case, name):
-    a, b = [values(max((d for d in c.iterdir() if re.fullmatch(r'[\d.e-]+', d.name) and d.name != '0'),
-                     key=lambda d: float(d.name))/name) for c in (reference, case)]
+    a, b = [values(latest(c)/name) for c in (reference, case)]
     x, y = (a[0], b[0]) if name == 'p' else (0., 0.)
     return (sum(((u-x)-(v-y))**2 for u, v in zip(a, b))/sum((u-x)**2 for u in a))**0.5
 

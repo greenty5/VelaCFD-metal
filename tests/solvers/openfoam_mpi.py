@@ -1,9 +1,17 @@
+#!/usr/bin/env python3
+# VelaCFD - GPU-native finite-volume CFD
+# SPDX-License-Identifier: LicenseRef-PolyForm-Noncommercial-1.0.0
 """Time OpenFOAM itself with MPI on the cases of metal_mesh_suite.py, with the same tolerances.
 python3 -B openfoam_mpi.py CASES_DIR IMAGE REPEATS CASE[,CASE...] MODE... > results.csv
-IMAGE is a Docker image with OpenFOAM, or "native" when its environment is loaded. MODE is gamg:RANKS (GAMG for p,
-symGaussSeidel for U), mix:RANKS (GAMG and DILU-PBiCGStab), pcg:RANKS (GAMG-PCG and DILU-PBiCGStab, as the Metal
-suite) or sym:RANKS (as pcg with symmetric smoothing). On closed domains with tight tolerances GAMG-PCG may stall. SUITE_TIGHT=1 solves to 1e-9 with relTol 0. SUITE_FIELDS=DIR keeps the final fields.
-wall_s covers mpirun from launch to exit, loop_s the time loop with the final output, neither the decomposition.
+IMAGE is a Docker image with OpenFOAM (installed under /usr/lib/openfoam, with python3), or "native" when its
+environment is loaded. MODE is gamg:RANKS (GAMG for p, symGaussSeidel for U), mix:RANKS (GAMG and DILU-PBiCGStab),
+pcg:RANKS (GAMG-PCG and DILU-PBiCGStab, as the Metal suite) or sym:RANKS (as pcg with symmetric smoothing).
+A case without system/algorithm, such as the template of metal_cpu_threads.py, keeps the algorithm of its fvSolution.
+SUITE_TIGHT=1 solves to 1e-9 with relTol 0. SUITE_FIELDS=DIR keeps the final fields and SUITE_LOGS=DIR the solver
+logs. SUITE_TIMEOUT=SECONDS stops a run that takes longer: on closed domains with tight tolerances GAMG-PCG may stall.
+wall_s covers mpirun from launch to exit, loop_s the time loop with the output of the final fields (which the
+loop_s of the VelaCFD suites excludes), neither the decomposition. cpus is the number of processors the run may use:
+with fewer than RANKS the ranks share them.
 """
 import csv
 import os
@@ -13,6 +21,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 
 HEAD = 'FoamFile { version 2.0; format ascii; class dictionary; object %s; }\n'
@@ -27,10 +36,13 @@ def configure(case, mode, ranks):
         gamg = 'smoother symGaussSeidel; nPreSweeps 1; nPostSweeps 1; nVcycles 1;'
     solver = f'PCG; preconditioner {{ preconditioner GAMG; {gamg} {p} }}' if mode in ('pcg', 'sym') else f'GAMG; {gamg}'
     velocity = ('smoothSolver; smoother symGaussSeidel;' if mode == 'gamg' else 'PBiCGStab; preconditioner DILU;')
+    algorithm = case/'system/algorithm'
+    algorithm = algorithm.read_text() if algorithm.exists() else (case/'system/fvSolution').read_text().split(
+        '\n}\n', 1)[1]
     (case/'system/fvSolution').write_text(
         HEAD % 'fvSolution' + f'solvers\n{{\n    p {{ solver {solver} {p} maxIter 20000; }}\n'
         f'    pFinal {{ $p; relTol 0; }}\n    U {{ solver {velocity} {u} maxIter 20000; }}\n'
-        '    UFinal { $U; relTol 0; }\n}\n' + (case/'system/algorithm').read_text())
+        '    UFinal { $U; relTol 0; }\n}\n' + algorithm)
     (case/'system/decomposeParDict').write_text(
         HEAD % 'decomposeParDict' + f'numberOfSubdomains {ranks}; method scotch;\n')
 
@@ -52,6 +64,10 @@ def solve(source, mode, trial):
         text = []
         with subprocess.Popen([*command, '-case', str(case)], stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                               text=True) as process:
+            timer = threading.Timer(float(os.environ.get('SUITE_TIMEOUT', 'inf')), process.kill)
+            timer.daemon = True
+            if 'SUITE_TIMEOUT' in os.environ:
+                timer.start()
             for line in process.stdout:
                 text.append(line)
                 if line.startswith('Starting time loop'):
@@ -59,7 +75,10 @@ def solve(source, mode, trial):
                 elif line.startswith('ExecutionTime'):
                     last = time.perf_counter()
         wall = time.perf_counter()-start
+        timer.cancel()
         text = ''.join(text)
+        if logs := os.environ.get('SUITE_LOGS'):
+            (Path(logs)/f'{source.name}_{method}_{ranks}_{trial}.log').write_text(text)
         solves = re.findall(r'Solving for (\w+), .*?Final residual = ([^,]+), No Iterations (\d+)', text)
         ok = process.returncode == 0 and '\nEnd\n' in text
         fields = os.environ.get('SUITE_FIELDS')
@@ -71,8 +90,9 @@ def solve(source, mode, trial):
             target.mkdir(parents=True, exist_ok=True)
             for name in ('U', 'p'):
                 shutil.copy(final/name, target/name)
-        return dict(case=source.name, trial=trial, mode=mode,
-                    status='ok' if ok else text.strip()[-80:].replace('\n', ' '),
+        status = 'ok' if ok else 'timeout' if process.returncode == -9 else text.strip()[-80:].replace('\n', ' ')
+        return dict(case=source.name, trial=trial, mode=mode, status=status,
+                    cpus=len(os.sched_getaffinity(0)) if hasattr(os, 'sched_getaffinity') else os.cpu_count(),
                     wall_s=round(wall, 3), loop_s=round(last-first, 3) if ok else '',
                     p_iterations=sum(int(s[2]) for s in solves if s[0] == 'p'),
                     U_iterations=sum(int(s[2]) for s in solves if s[0] != 'p'))
@@ -82,10 +102,11 @@ def main(cases, image, repeats, names, modes):
     if image != 'native':
         script = Path(__file__).resolve()
         command = ['docker', 'run', '--rm', '-v', f'{cases}:/cases:ro', '-v', f'{script.parent}:/scripts:ro',
-                   '--shm-size=2g', '-e', 'SUITE_TIGHT', '-e', 'PYTHONDONTWRITEBYTECODE=1']
-        if fields := os.environ.get('SUITE_FIELDS'):
-            Path(fields).mkdir(parents=True, exist_ok=True)
-            command += ['-v', f'{Path(fields).resolve()}:/fields', '-e', 'SUITE_FIELDS=/fields']
+                   '--shm-size=2g', '-e', 'SUITE_TIGHT', '-e', 'SUITE_TIMEOUT', '-e', 'PYTHONDONTWRITEBYTECODE=1']
+        for variable, mount in [('SUITE_FIELDS', '/fields'), ('SUITE_LOGS', '/logs')]:
+            if kept := os.environ.get(variable):
+                Path(kept).mkdir(parents=True, exist_ok=True)
+                command += ['-v', f'{Path(kept).resolve()}:{mount}', '-e', f'{variable}={mount}']
         shell = ('source $(ls -d /usr/lib/openfoam/openfoam*/etc/bashrc | tail -1); '
                  f'exec python3 /scripts/{script.name} /cases native {repeats} {",".join(names)} {" ".join(modes)}')
         sys.exit(subprocess.run([*command, image, 'bash', '-c', shell]).returncode)
