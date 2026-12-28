@@ -5,8 +5,8 @@
 Run from the directory of a build with both OpenMP and Metal:
 python3 -B ../tests/solvers/metal_cpu_threads.py FRESH_DIR SIDE STEPS REPEATS MODE... > results.csv
 MODE is cpu:THREADS (GAMG-PCG and DILU-PBiCGStab), gamg:THREADS (GAMG and symGaussSeidel) or
-metal:THREADS[:KEY=VALUE...] (host threads, entries of the pressure solver). The first MODE is the reference for the
-field differences. FRESH_DIR/template is the case, which openfoam_mpi.py can run as well.
+metal:THREADS[:KEY=VALUE...] (GAMG-PCG and diagonal PBiCGStab, with the host threads and entries of the pressure
+solver; U.preconditioner=DILU changes that of U). The first MODE is the reference for the field differences. FRESH_DIR/template is the case, which openfoam_mpi.py can run as well.
 The time step keeps nu*dt/h^2 = 10: with two pressure corrections, 1000 x 1000 cells diverged at 30 and at 100.
 """
 import csv
@@ -28,14 +28,16 @@ def norm_difference(reference, case, name):
 
 
 def configure(case, metal, options):
-    """Replace the exported solvers by GAMG-PCG for p and DILU-PBiCGStab for U."""
+    """Replace the exported solvers by GAMG-PCG for p and PBiCGStab for U."""
     path = case/'system/fvSolution'
     prefix = 'solver Metal' if metal else 'solver '
+    velocity = options.pop('U.preconditioner', 'diagonal' if metal else 'DILU')
+    options = ''.join(f'{k} {v}; ' for k, v in options.items())
 
     def entry(match):
         if 'PCG' in match[0]:
             return prefix+'PCG; preconditioner GAMG; nVcycles 1; '+options
-        return prefix+'PBiCGStab; preconditioner DILU; '
+        return prefix+'PBiCGStab; preconditioner '+velocity+'; '
     path.write_text(re.sub(r'solver [^{}]+?(?=tolerance)', entry, path.read_text()))
 
 
@@ -58,7 +60,7 @@ def solve(template, env, case, mode, steps):
     env = dict(env, OMP_NUM_THREADS=threads)
     if kind == 'metal':
         env['VELA_METAL_PROFILE'] = '1'
-    configure(case, kind == 'metal', ''.join(o.replace('=', ' ')+'; ' for o in options))
+    configure(case, kind == 'metal', dict(o.split('=', 1) for o in options))
     if kind == 'gamg':
         path = case/'system/fvSolution'
         text = path.read_text().replace('solver PCG; preconditioner GAMG; nVcycles 1;',
@@ -79,7 +81,7 @@ def solve(template, env, case, mode, steps):
                U_iterations=sum(int(s[2]) for s in solves if s[0] != 'p'),
                max_residual=max(float(s[1]) for s in solves),
                Co_max=max(map(float, re.findall(r'Courant Number mean: \S+ max: (\S+)', text))))
-    for field, method in [('p', 'GAMGMetalPCG'), ('U', 'DILUMetalPBiCGStab')]:
+    for field, method in [('p', 'GAMGMetalPCG'), ('U', '(?:DILU)?MetalPBiCGStab')]:
         row[field+'_gpu_s'] = sum(map(float, re.findall(r'^MetalProfile '+method+r' .*?gpu_s=(\S+)', text, re.M)))
     return row
 

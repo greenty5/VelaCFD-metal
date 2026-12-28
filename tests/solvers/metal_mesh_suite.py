@@ -6,8 +6,9 @@ Meshes (needs Docker with OpenFOAM): python3 -B metal_mesh_suite.py make CASES_D
 Runs, from the directory of a build with OpenMP and Metal: python3 -B ../tests/solvers/metal_mesh_suite.py run
     CASES_DIR FRESH_DIR REPEATS CASE[,CASE...] MODE... > results.csv
 MODE is cpu:THREADS (GAMG-preconditioned PCG), gamg:THREADS (GAMG alone, on the CPU) or
-metal:THREADS[:key=value...]. U is solved by DILU-PBiCGStab in all of them. Upper-case keys are environment
-variables, others entries of the pressure solver, e.g. metal:5:metalCoarseScale=1.3.
+metal:THREADS[:key=value...]. U is solved by PBiCGStab, with DILU on the CPU and the diagonal on Metal. Upper-case
+keys are environment variables, U.key an entry of the velocity solver, others entries of the pressure solver, e.g.
+metal:5:metalCoarseScale=1.3:U.preconditioner=DILU.
 VELA=PATH runs another executable. SUITE_TIGHT=1 solves every system to 1e-9 with relTol 0.
 The field differences refer to the first MODE, or to the U and p files in SUITE_REFERENCE, a directory name in which
 {case} stands for the case, such as the fields kept by openfoam_mpi.py: fields/{case}_mix_12.
@@ -151,15 +152,18 @@ def solution(case, kind, options):
     tight = os.environ.get('SUITE_TIGHT') == '1'
     p = 'tolerance 1e-9; relTol 0;' if tight else 'tolerance 1e-8; relTol 0.01;'
     u = 'tolerance 1e-9; relTol 0;' if tight else 'tolerance 1e-8; relTol 0.1;'
-    entry = {'preconditioner': 'GAMG', 'nVcycles': '1', **{k: v for k, v in options.items() if not k.isupper()}}
+    entry = {'preconditioner': 'GAMG', 'nVcycles': '1', **{k: v for k, v in options.items() if not k.isupper() and k[:2] != 'U.'}}
     if entry['preconditioner'] != 'GAMG':
         entry = dict(preconditioner=entry['preconditioner'])
     keys = ' '.join(f'{k} {v};' for k, v in entry.items())
     m = 'Metal' if kind == 'metal' else ''
+    velocity = {'solver': m+'PBiCGStab', 'preconditioner': 'DILU' if kind != 'metal' else 'diagonal',
+                **{k[2:]: v for k, v in options.items() if k[:2] == 'U.'}}
+    velocity = ' '.join(f'{k} {v};' for k, v in velocity.items())
     pressure = 'GAMG; smoother GaussSeidel;' if kind == 'gamg' else f'{m}PCG; {keys}'
     write(case/'system/fvSolution', 'dictionary',
           f'solvers\n{{\n    p {{ solver {pressure} {p} maxIter {MAX_ITER}; }}\n    pFinal {{ $p; relTol 0; }}\n'
-          f'    U {{ solver {m}PBiCGStab; preconditioner DILU; {u} maxIter {MAX_ITER}; }}\n'
+          f'    U {{ {velocity} {u} maxIter {MAX_ITER}; }}\n'
           f'    UFinal {{ $U; relTol 0; }}\n}}\n'
           + (case/'system/algorithm').read_text())
 
