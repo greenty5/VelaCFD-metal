@@ -1150,11 +1150,12 @@ void surfaceSumKernel(const FvView v, const T* faceVal, scalar coeff, bool divid
         v.m.nCells, VELA_LAMBDA(label c) {
             T s = FieldTraits<T>::uniform(0);
             for (label k = v.m.cellFaceOffsets[c]; k < v.m.cellFaceOffsets[c + 1]; ++k) {
-                const label f = v.m.cellFaces[k];
-                if (f < v.m.nInternalFaces) {
-                    s += (v.m.owner[f] == c ? scalar(1) : scalar(-1)) * faceVal[f];
+                // Only active boundary faces are listed.
+                const label f = v.m.cellFacesSigned[k];
+                if (f >= 0) {
+                    s += faceVal[f];
                 } else {
-                    s += v.boundaryActive[f - v.m.nInternalFaces] * faceVal[f];
+                    s -= faceVal[~f];
                 }
             }
             s *= coeff;

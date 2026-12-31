@@ -59,6 +59,8 @@ struct FvMeshView {
     // in order with the coupled ones where their patch is); the same array
     // as cellFaces on meshes without coupled patches.
     const label* cellFacesFoam{nullptr};
+    // cellFaces with ~f instead of f for the faces the cell does not own.
+    const label* cellFacesSigned{nullptr};
 
     // Ghost cells of coupled patches (see vela/mesh/coupling.hpp): cell
     // indices nCells .. nCells+nGhosts-1. Coupled faces are internal faces
@@ -308,7 +310,7 @@ private:
     bool moving_ = false;
     bool presetV0_ = false;
     std::vector<scalar> topoOldV0_, topoOldV00_;
-    Array<label> cellFaceOffsets_, cellFaces_, cellFacesFoam_;
+    Array<label> cellFaceOffsets_, cellFaces_, cellFacesFoam_, cellFacesSigned_;
     Array<label> donorOffsets_, donorCells_, ghostTransform_, donorTransform_;
     Array<scalar> donorWeights_;
     Array<Tensor> transforms_;

@@ -355,17 +355,21 @@ void FvMesh::build(const PolyMesh& mesh, bool sameTopology) {
         }
         for (label f = 0; f < nPI; ++f) ++offsets[neighbour[f] + 1];
         for (label c = 0; c < nCells_; ++c) offsets[c + 1] += offsets[c];
-        std::vector<label> cellFaces(offsets.back());
+        std::vector<label> cellFaces(offsets.back()), cellFacesSigned(offsets.back());
         std::vector<label> fill(offsets.begin(), offsets.end() - 1);
         for (label f = 0; f < nFaces_; ++f) {
             if (!listed[f]) continue;
+            cellFacesSigned[fill[owner[f]]] = f;
             cellFaces[fill[owner[f]]++] = f;
-            if (f < nPI) cellFaces[fill[neighbour[f]]++] = f;
+            if (f >= nPI) continue;
+            cellFacesSigned[fill[neighbour[f]]] = ~f;
+            cellFaces[fill[neighbour[f]]++] = f;
         }
         owner_.assign(owner);
         neighbour_.assign(neighbour);
         cellFaceOffsets_.assign(offsets);
         cellFaces_.assign(cellFaces);
+        cellFacesSigned_.assign(cellFacesSigned);
         // The same lists in OpenFOAM's face order, for order-dependent
         // per-face updates (multi-directional limiters): the PolyMesh's
         // internal faces, then its patches in order, the coupled faces
@@ -770,6 +774,7 @@ FvMeshView FvMesh::view() const {
     v.cellFaceOffsets = cellFaceOffsets_.data();
     v.cellFaces = cellFaces_.data();
     v.cellFacesFoam = cellFacesFoam_.size() > 0 ? cellFacesFoam_.data() : cellFaces_.data();
+    v.cellFacesSigned = cellFacesSigned_.data();
     v.nGhosts = couplings_.nGhosts;
     return v;
 }

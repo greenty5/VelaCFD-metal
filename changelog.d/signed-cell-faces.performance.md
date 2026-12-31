@@ -1,0 +1,1 @@
+- Sums over a cell's faces no longer look up the owner of each face for its sign.
