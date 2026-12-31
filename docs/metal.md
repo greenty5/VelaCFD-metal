@@ -100,7 +100,11 @@ DILU if the diagonal needs many times more iterations, as with large time steps.
 the GAMG preconditioner. In single runs during development, values from 1.35 to 1.65 gave times within about 7% of each
 other on the meshes below. The sweep and smoother entries of GAMG do not apply to the Metal cycle.
 
-Set `VELA_METAL_PROFILE=1` to print the iterations, dispatches and times of every solve, in seconds:
+While the pressure matrix stays the same, as between the correctors of a PIMPLE step, the solver keeps the multigrid
+levels on the GPU. This does not change the results.
+
+Set `VELA_METAL_PROFILE=1` to print the iterations, dispatches and times of every solve, in seconds. `reused=1` marks a
+solve that kept the multigrid levels of the previous one.
 
 | Entry | Time spent on |
 |---|---|

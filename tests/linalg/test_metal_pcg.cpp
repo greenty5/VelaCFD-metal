@@ -5,6 +5,7 @@
 #include <cmath>
 #include <cstdio>
 #include <thread>
+#include <utility>
 
 #include "linalg/linalg_test_util.hpp"
 #include "test_util.hpp"
@@ -229,6 +230,58 @@ int checkReuse(std::initializer_list<int> rounds) {
     return iterations;
 }
 
+// Pressure correctors solve the same matrix again, held by a new object and
+// solved by another solver (pFinal). Only an identical one may skip the setup.
+void checkSameMatrix() {
+    Model first(17, 0), other(12, 0);
+    const int n = first.mesh.nCells;
+    std::vector<double> exact(n);
+    for (int i = 0; i < n; ++i) exact[i] = std::sin(0.17 * i);
+    auto p = makeSolver(controls("MetalPCG", "GAMG"));
+    auto last = controls("MetalPCG", "GAMG");
+    last.tolerance = 1e-11;
+    auto pFinal = makeSolver(last);
+    const auto solve = [&](LinearSolver& solver, const test::HostLdu& host, bool reused) {
+        LduMatrix A(first.addr);
+        host.upload(A);
+        Array<scalar> b(host.mul(exact)), x(std::vector<double>(n, 0));
+        MetalStats stats;
+        metalStats = &stats;
+        CHECK(solver.solve(A, x.span(), b.cspan()).converged);
+        metalStats = nullptr;
+        CHECK(stats.reusedMatrices == int(reused));
+        CHECK(test::maxAbsDiff(exact, x.toHost()) <= 1e-7);
+        return std::make_pair(stats.iterations, x.toHost());
+    };
+    const auto fresh = solve(*p, first.host, false);
+    const auto again = solve(*p, first.host, true);
+    CHECK(fresh == again);
+    solve(*pFinal, first.host, true);
+
+    // One coefficient, by one unit in the last place.
+    auto changed = first.host;
+    changed.diag[n / 2] = std::nextafter(changed.diag[n / 2], 1e30);
+    solve(*p, changed, false);
+    solve(*p, changed, true);
+    auto& face = changed.upper[changed.upper.size() / 2];
+    face = std::nextafter(face, 1e30);
+    changed.lower[changed.upper.size() / 2] = face;
+    solve(*p, changed, false);
+
+    // Another cycle setting, and other systems in the same buffers.
+    auto scaled = controls("MetalPCG", "GAMG");
+    scaled.metalCoarseScale = 1.3;
+    auto scaledSolver = makeSolver(scaled);
+    solve(*scaledSolver, changed, false);
+    solve(*p, first.host, false);
+    for (auto* m : {&first, &other}) {
+        const int size = m->mesh.nCells;
+        Array<scalar> b(std::vector<double>(size, 1)), x(std::vector<double>(size, 0));
+        makeSolver(controls("MetalPBiCGStab", "diagonal"))->solve(m->A, x.span(), b.cspan());
+        CHECK(solve(*p, first.host, false) == fresh);
+    }
+}
+
 void checkRefused(SolverControls c, double convection = 0) {
     Model m(8, convection);
     const int n = m.mesh.nCells;
@@ -264,6 +317,7 @@ int main() {
     std::thread([&] { fresh = checkReuse({2}); }).join();
     std::printf("iterations with reused buffers=%d, fresh=%d\n", reused, fresh);
     CHECK(reused == fresh);
+    checkSameMatrix();
     checkRefused(controls("MetalPCG", "FDIC"));
     checkRefused(controls("MetalPBiCGStab", "DIC"));
     checkRefused(controls("MetalPCG", "diagonal"), 0.15);  // asymmetric

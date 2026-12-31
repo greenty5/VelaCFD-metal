@@ -211,6 +211,74 @@ kernel void distributed(device const int* offsets [[buffer(0)]],
 #include "metal_velocity.inc"
     ;
 
+// The constant part of the error, removed exactly in FP64. Closed domains fix
+// the pressure level in one cell only, a nearly singular mode that FP32
+// restarts resolve slowly.
+class ConstantMode {
+    Array<scalar> rowSum_;
+    double energy_ = 0;
+
+public:
+    ConstantMode(const LduMatrix& A, Array<scalar>& tmp) : rowSum_(A.nCells()) {
+        scalar* one = tmp.data();
+        parallel_for(A.nCells(), [=](label i) { one[i] = 1; });
+        A.Amul(rowSum_.span(), tmp.cspan());
+        const scalar* row = rowSum_.data();
+        energy_ = parallel_sum<scalar>(A.nCells(), [=](label i) { return row[i]; });
+    }
+
+    // Updates x and its residual. Returns the new L1 norm of the residual.
+    double remove(int n, double sign, scalar* x, scalar* res, double norm) const {
+        if (!(energy_ * sign > 0)) return norm;
+        const double shift = parallel_sum<scalar>(n, [=](label i) { return res[i]; }) / energy_;
+        const scalar* row = rowSum_.data();
+        return parallel_sum<scalar>(n, [=](label i) {
+            x[i] += shift;
+            res[i] -= shift * row[i];
+            return std::abs(res[i]);
+        });
+    }
+};
+
+// The matrix the GAMG levels on the GPU belong to. Pressure correctors solve
+// the same one several times, each time in a new LduMatrix.
+class CycleMatrix {
+    Array<scalar> diag_, upper_;
+    std::uint64_t addressing_ = 0, maps_ = 0;
+    double coarseScale_ = 0;
+
+    static bool equal(const Array<scalar>& a, Span<const scalar> b) {
+        const scalar *p = a.data(), *q = b.data();
+        return a.size() == b.size() && !parallel_sum<label>(b.size(), [=](label i) { return label(!(p[i] == q[i])); });
+    }
+    static void assign(Array<scalar>& a, Span<const scalar> b) {
+        if (a.size() != b.size()) a = Array<scalar>(b.size());
+        copy(a.span(), b);
+    }
+
+public:
+    std::unique_ptr<ConstantMode> constant;
+
+    void clear() { addressing_ = 0; }
+
+    // Whether every FP64 coefficient, the levels and the scale are the same.
+    // Interface weights could change without the coefficients.
+    bool matches(const LduMatrix& A, const GAMGHierarchy& hierarchy, double coarseScale) const {
+        return addressing_ && addressing_ == A.addressing().id() && hierarchy.holds(A.addressing()) &&
+               maps_ == hierarchy.mapsId() && coarseScale_ == coarseScale && equal(diag_, A.diag()) &&
+               equal(upper_, A.upper());
+    }
+
+    void set(const LduMatrix& A, const GAMGHierarchy& hierarchy, double coarseScale) {
+        if (A.addressing().hasInterfaces()) return;
+        assign(diag_, A.diag());
+        assign(upper_, A.upper());
+        maps_ = hierarchy.mapsId();
+        coarseScale_ = coarseScale;
+        addressing_ = A.addressing().id();
+    }
+};
+
 struct Context {
     id<MTLDevice> device = MTLCreateSystemDefaultDevice();
     id<MTLCommandQueue> queue = [device newCommandQueue];
@@ -220,6 +288,7 @@ struct Context {
     id<MTLComputePipelineState> incomplete, multigrid;
     id<MTLBuffer> buffers[20] = {};
     MetalCycle cycle;
+    CycleMatrix cycleMatrix;
     // LduAddressing::id() of the rows and of the colouring in the buffers, and
     // the sign of the uploaded coefficients.
     std::uint64_t rowsId = 0, coloringId = 0;
@@ -486,6 +555,7 @@ int upload(Context& gpu, const LduMatrix& A, const Method& method, double sign, 
     const auto m = A.view();
     const int entries = m.addr.rowOffsets[n];
     const auto id = A.addressing().id();
+    gpu.cycleMatrix.clear();
     if (gpu.rowsId != id) {
         gpu.rowsId = 0;
         auto offsets = gpu.reserve<int>(0, n + 1);
@@ -542,35 +612,6 @@ double spmvError(Context& gpu, const LduMatrix& A, double sign, Array<scalar>& a
     return std::sqrt(err2 / ref2);
 }
 
-// The constant part of the error, removed exactly in FP64. Closed domains fix
-// the pressure level in one cell only, a nearly singular mode that FP32
-// restarts resolve slowly.
-class ConstantMode {
-    Array<scalar> rowSum_;
-    double energy_ = 0;
-
-public:
-    ConstantMode(const LduMatrix& A, Array<scalar>& tmp) : rowSum_(A.nCells()) {
-        scalar* one = tmp.data();
-        parallel_for(A.nCells(), [=](label i) { one[i] = 1; });
-        A.Amul(rowSum_.span(), tmp.cspan());
-        const scalar* row = rowSum_.data();
-        energy_ = parallel_sum<scalar>(A.nCells(), [=](label i) { return row[i]; });
-    }
-
-    // Updates x and its residual. Returns the new L1 norm of the residual.
-    double remove(int n, double sign, scalar* x, scalar* res, double norm) const {
-        if (!(energy_ * sign > 0)) return norm;
-        const double shift = parallel_sum<scalar>(n, [=](label i) { return res[i]; }) / energy_;
-        const scalar* row = rowSum_.data();
-        return parallel_sum<scalar>(n, [=](label i) {
-            x[i] += shift;
-            res[i] -= shift * row[i];
-            return std::abs(res[i]);
-        });
-    }
-};
-
 // Bound of the L1 norm of the rounding errors in the FP64 residual b-Ax. A
 // residual below it cannot be lowered reliably by any solver.
 double residualNoise(const LduMatrix& A, Span<const scalar> x, Span<const scalar> b) {
@@ -585,11 +626,11 @@ double residualNoise(const LduMatrix& A, Span<const scalar> x, Span<const scalar
 
 void printProfile(const std::string& name, const MetalStats& s) {
     std::printf(
-        "MetalProfile %s levels=%d iterations=%d dispatches=%d precon=%d batches=%d gpu_s=%.9g encode_s=%.9g "
-        "wait_s=%.9g matrix_s=%.9g hierarchy_s=%.9g cycle_s=%.9g residual_s=%.9g solve_s=%.9g\n",
-        name.c_str(), s.levels, s.iterations, s.dispatches, s.preconditionerDispatches, s.batches, s.gpuSeconds,
-        s.encodeSeconds, s.waitSeconds, s.matrixSeconds, s.hierarchySeconds, s.cycleSeconds, s.residualSeconds,
-        s.solveSeconds);
+        "MetalProfile %s levels=%d reused=%d iterations=%d dispatches=%d precon=%d batches=%d gpu_s=%.9g "
+        "encode_s=%.9g wait_s=%.9g matrix_s=%.9g hierarchy_s=%.9g cycle_s=%.9g residual_s=%.9g solve_s=%.9g\n",
+        name.c_str(), s.levels, s.reusedMatrices, s.iterations, s.dispatches, s.preconditionerDispatches, s.batches,
+        s.gpuSeconds, s.encodeSeconds, s.waitSeconds, s.matrixSeconds, s.hierarchySeconds, s.cycleSeconds,
+        s.residualSeconds, s.solveSeconds);
 }
 
 // Seconds since the construction or the last call.
@@ -650,7 +691,13 @@ SolverPerformance MetalLinearSolver::solve(const LduMatrix& A, Span<scalar> x, S
         Lap lap;
         A.cacheRowValues();
         const double sign = A.view().diag[0] > 0 ? 1 : -1;
-        const int colors = upload(gpu, A, method, sign, sameOffDiagonals_);
+        if (method.gamg()) {
+            if (!gamg_) gamg_ = GAMGHierarchy::shared(controls_);
+            GAMGHierarchy::acquire(gamg_, A.addressing());
+        }
+        const bool sameMatrix = method.gamg() && gpu.cycleMatrix.matches(A, *gamg_, controls_.metalCoarseScale);
+        const int colors = sameMatrix ? 0 : upload(gpu, A, method, sign, sameOffDiagonals_);
+        stats.reusedMatrices += sameMatrix;
         stats.matrixSeconds += lap();
 
         Array<scalar> ax(n), tmp(n);
@@ -667,18 +714,20 @@ SolverPerformance MetalLinearSolver::solve(const LduMatrix& A, Span<scalar> x, S
         SolverPerformance perf;
         perf.solverName = controls_.solver;
         if (method.gamg() || method.incomplete()) perf.solverName = controls_.preconditioner + controls_.solver;
-        std::unique_ptr<ConstantMode> constant;
-        if (method.gamg()) {
-            if (!gamg_) gamg_ = GAMGHierarchy::shared(controls_);
-            GAMGHierarchy::acquire(gamg_, A.addressing());
+        if (method.gamg() && !sameMatrix) {
             gamg_->updateMatrices(A);
             stats.hierarchySeconds += lap();
             gpu.cycle.setup(gpu.device, *gamg_, controls_.metalCoarseScale, sign, gpu.buffers[0], gpu.buffers[1],
                             gpu.buffers[2], gpu.buffers[3]);
+            gpu.cycleMatrix.constant = std::make_unique<ConstantMode>(A, tmp);
+            gpu.cycleMatrix.set(A, *gamg_, controls_.metalCoarseScale);
+            stats.cycleSeconds += lap();
+        }
+        const ConstantMode* constant = nullptr;
+        if (method.gamg()) {
             stats.levels = gpu.cycle.levels();
             stats.regularRows = gpu.cycle.regularRows();
-            constant = std::make_unique<ConstantMode>(A, tmp);
-            stats.cycleSeconds += lap();
+            constant = gpu.cycleMatrix.constant.get();
         }
 
         auto rhs = gpu.reserve<float>(4, n);
