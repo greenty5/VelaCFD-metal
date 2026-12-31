@@ -308,6 +308,49 @@ void checkSplitRestriction() {
     }
 }
 
+// Columns farther than 32767 from their row do not fit the 16-bit form. The
+// coarse levels of such a matrix still use it, and so does the next matrix in
+// the same buffers.
+void checkFarColumns() {
+    struct Slab {
+        PolyMesh mesh;
+        LduAddressing addr;
+        LduMatrix A;
+        test::HostLdu host;
+        Slab(int nx, int ny, double convection)
+            : mesh(makeBoxMesh(nx, ny, 2)),
+              addr(LduAddressing::fromMesh(mesh)),
+              A(addr),
+              host(test::modelMatrix(mesh, true, convection)) {
+            host.upload(A);
+        }
+    };
+    const auto check = [](Slab& m, const std::string& method, const std::string& preconditioner, bool far) {
+        const int n = m.mesh.nCells;
+        std::vector<double> exact(n);
+        for (int i = 0; i < n; ++i) exact[i] = std::sin(0.17 * i);
+        Array<scalar> b(m.host.mul(exact)), x(std::vector<double>(n, 0));
+        MetalStats stats;
+        metalStats = &stats;
+        CHECK(makeSolver(controls(method, preconditioner))->solve(m.A, x.span(), b.cspan()).converged);
+        metalStats = nullptr;
+        std::printf("%s %s n=%d far=%d near levels=%d/%d SpMV error=%.2e iterations=%d\n", method.c_str(),
+                    preconditioner.c_str(), n, far, stats.nearLevels, stats.levels, stats.maxSpmvError, stats.iterations);
+        CHECK(stats.maxSpmvError < 1e-6);
+        CHECK(test::maxAbsDiff(exact, x.toHost()) <= 1e-6);
+        if (preconditioner == "GAMG") CHECK(stats.nearLevels == stats.levels - 1 - int(far));
+    };
+    // One layer is one more than the limit, and exactly the limit.
+    Slab far(256, 128, 0), farConvection(256, 128, 0.15), near(217, 151, 0), nearConvection(217, 151, 0.15);
+    for (bool wide : {true, false, true}) {
+        Slab &p = wide ? far : near, &u = wide ? farConvection : nearConvection;
+        check(p, "MetalPCG", "GAMG", wide);
+        check(p, "MetalPCG", "DIC", wide);
+        check(u, "MetalPBiCGStab", "diagonal", wide);
+        check(u, "MetalPBiCG", "DILU", wide);
+    }
+}
+
 void checkRefused(SolverControls c, double convection = 0) {
     Model m(8, convection);
     const int n = m.mesh.nCells;
@@ -345,6 +388,7 @@ int main() {
     CHECK(reused == fresh);
     checkSameMatrix();
     checkSplitRestriction();
+    checkFarColumns();
     checkRefused(controls("MetalPCG", "FDIC"));
     checkRefused(controls("MetalPBiCGStab", "DIC"));
     checkRefused(controls("MetalPCG", "diagonal"), 0.15);  // asymmetric

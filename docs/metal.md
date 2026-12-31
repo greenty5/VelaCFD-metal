@@ -112,6 +112,12 @@ On 1.1 million renumbered tetrahedra (LES, 20 PIMPLE steps with 2 correctors and
 the pressure iterations, from 1984 to 986, and cut the time of the steps from 7.9 s to 5.8 s. On hexahedral and
 snappyHexMesh meshes keep the defaults: these entries made them slower.
 
+The GPU time is mostly that of reading the matrix. Where all neighbours of a cell are within 32767 cell numbers, the
+solvers store them in half the space, which cut the GPU time of the pressure solver by 12-14%. Tetrahedral and
+snappyHexMesh meshes near a million cells usually need `renumberMesh` for this. With both, 20 PIMPLE steps on the
+tetrahedra above took 5.5 s, and 30 SIMPLEC iterations on 0.9 million snappyHexMesh cells 3.3 s instead of 3.5 s. Do not
+renumber structured blockMesh cases: on one of them the pressure solver then needed 19% more iterations.
+
 While the pressure matrix stays the same, as between the correctors of a PIMPLE step, the solver keeps the multigrid
 levels on the GPU. This does not change the results.
 

@@ -41,7 +41,7 @@ kernel void velocity(device const int* offsets [[buffer(0)]],
     if (stage == 11) {
         if (i < n && color[i] == args.w) {
             float value = rhs[i];
-            for (int j = offsets[i]; j < offsets[i+1]; ++j) value -= values[j]*x[cols[j]];
+            for (int j = offsets[i]; j < offsets[i+1]; ++j) value -= values[j]*x[column(cols, i, j)];
             x[i] = value/diag[i];
         }
         return;
@@ -89,8 +89,8 @@ kernel void velocity(device const int* offsets [[buffer(0)]],
         } else if (stage == 2 && bicg) {
             float y = diag[i]*p[i], z = diag[i]*q[i];
             for (int j = offsets[i]; j < offsets[i+1]; ++j) {
-                y += values[j]*p[cols[j]];
-                z += transpose[j]*q[cols[j]];
+                y += values[j]*p[column(cols, i, j)];
+                z += transpose[j]*q[column(cols, i, j)];
             }
             ap[i] = y;
             aux[i] = z;
@@ -99,7 +99,7 @@ kernel void velocity(device const int* offsets [[buffer(0)]],
             device const float* d = stage == 2 ? p : r;
             float y = ilu ? diag[i]*z[i] : d[i];
             for (int j = offsets[i]; j < offsets[i+1]; ++j) {
-                int col = cols[j];
+                int col = column(cols, i, j);
                 y += values[j]*(ilu ? z[col] : d[col]/diag[col]);
             }
             if (stage == 2) {
@@ -132,7 +132,7 @@ kernel void velocity(device const int* offsets [[buffer(0)]],
             v = float2(r[i]*r[i], shadow[i]*z[i]);
         } else if (stage == 12) {
             float residual = rhs[i] - diag[i]*x[i];
-            for (int j = offsets[i]; j < offsets[i+1]; ++j) residual -= values[j]*x[cols[j]];
+            for (int j = offsets[i]; j < offsets[i+1]; ++j) residual -= values[j]*x[column(cols, i, j)];
             v.x = residual*residual;
         }
     }

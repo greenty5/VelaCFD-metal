@@ -6,6 +6,7 @@
 #import <Metal/Metal.h>
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -29,6 +30,12 @@ constexpr int bicgRestart = 48;
 const char* source = R"msl(
 #include <metal_stdlib>
 using namespace metal;
+// The time of the kernels is that of their memory traffic. Where every column
+// is near its row, cols holds the 16-bit distances instead of the columns.
+constant bool nearColumns [[function_constant(0)]];
+inline int column(device const int* cols, int row, int j) {
+    return nearColumns ? row + ((device const short*)cols)[j] : cols[j];
+}
 float sum256(float value, threadgroup float* tmp, uint t) {
     tmp[t] = value;
     threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -55,7 +62,7 @@ kernel void pcg(device const int* offsets [[buffer(0)]],
     if (args.y == 0) {
         for (int i = t; i < n; i += 256) {
             float v = diag[i]*rhs[i];
-            for (int j = offsets[i]; j < offsets[i+1]; ++j) v += values[j]*rhs[cols[j]];
+            for (int j = offsets[i]; j < offsets[i+1]; ++j) v += values[j]*rhs[column(cols, i, j)];
             delta[i] = v;
         }
         return;
@@ -75,7 +82,7 @@ kernel void pcg(device const int* offsets [[buffer(0)]],
         float pap = 0;
         for (int i = t; i < n; i += 256) {
             float v = diag[i]*p[i];
-            for (int j = offsets[i]; j < offsets[i+1]; ++j) v += values[j]*p[cols[j]];
+            for (int j = offsets[i]; j < offsets[i+1]; ++j) v += values[j]*p[column(cols, i, j)];
             ap[i] = v;
             pap += p[i]*v;
         }
@@ -186,7 +193,7 @@ kernel void distributed(device const int* offsets [[buffer(0)]],
         } else if (stage == 2 || stage == 7) {
             device const float* x = stage == 7 ? rhs : p;
             float y = diag[i]*x[i];
-            for (int j = offsets[i]; j < offsets[i+1]; ++j) y += values[j]*x[cols[j]];
+            for (int j = offsets[i]; j < offsets[i+1]; ++j) y += values[j]*x[column(cols, i, j)];
             if (stage == 7) delta[i] = y;
             else {
                 ap[i] = y;
@@ -282,16 +289,17 @@ public:
 struct Context {
     id<MTLDevice> device = MTLCreateSystemDefaultDevice();
     id<MTLCommandQueue> queue = [device newCommandQueue];
+    // One for 32-bit columns and one for 16-bit distances.
+    using Pipelines = std::array<id<MTLComputePipelineState>, 2>;
     id<MTLComputePipelineState> pipeline;
-    id<MTLComputePipelineState> multi;
-    id<MTLComputePipelineState> velocity;
-    id<MTLComputePipelineState> incomplete, multigrid;
+    Pipelines multi, velocity, incomplete, multigrid;
     id<MTLBuffer> buffers[20] = {};
     MetalCycle cycle;
     CycleMatrix cycleMatrix;
     // LduAddressing::id() of the rows and of the colouring in the buffers, and
     // the sign of the uploaded coefficients.
     std::uint64_t rowsId = 0, coloringId = 0;
+    bool nearColumns = false;  // form of the columns in the buffers
     double sign = 0;
 
     Context() {
@@ -305,14 +313,19 @@ struct Context {
             throw std::runtime_error("The Metal solvers require macOS 15 or newer");
         auto library = [device newLibraryWithSource:@(source) options:options error:&error];
         if (!library) throw std::runtime_error(error.localizedDescription.UTF8String);
-        auto build = [&](NSString* name) {
+        auto buildOne = [&](NSString* name, bool nearColumns) {
             NSError* failure = nil;
-            auto state = [device newComputePipelineStateWithFunction:[library newFunctionWithName:name] error:&failure];
+            auto constants = [MTLFunctionConstantValues new];
+            [constants setConstantValue:&nearColumns type:MTLDataTypeBool atIndex:0];
+            auto function = [library newFunctionWithName:name constantValues:constants error:&failure];
+            auto state = function ? [device newComputePipelineStateWithFunction:function error:&failure] : nil;
             if (!state) throw std::runtime_error(failure.localizedDescription.UTF8String);
             if (state.maxTotalThreadsPerThreadgroup < 256) throw std::runtime_error("Metal threadgroup too small");
             return state;
         };
-        pipeline = build(@"pcg");
+        auto build = [&](NSString* name) { return Pipelines{buildOne(name, false), buildOne(name, true)}; };
+        static_assert(smallGrid <= farthestColumn);
+        pipeline = buildOne(@"pcg", true);
         multi = build(@"distributed");
         velocity = build(@"velocity");
         incomplete = build(@"incomplete");
@@ -367,7 +380,7 @@ struct Context {
             auto command = [queue commandBuffer];
             auto encoder = [command computeCommandEncoder];
             if (!encoder) throw std::runtime_error("Metal encoder unavailable");
-            auto mainPipeline = mode == Pressure ? multi : velocity;
+            auto mainPipeline = (mode == Pressure ? multi : velocity)[nearColumns];
             [encoder setComputePipelineState:mainPipeline];
             for (int i = 0; i < (mode == Pressure ? 12 : 17); ++i)
                 if (i != 7) [encoder setBuffer:buffers[i] offset:0 atIndex:i];
@@ -385,12 +398,11 @@ struct Context {
                 const int output = transposed ? 18 : 17;
                 const int before = launches;
                 if (precon == Precon::GAMG) {
-                    [encoder setComputePipelineState:multigrid];
-                    launches += cycle.encode(encoder, buffers[input], buffers[output], cycles);
+                    launches += cycle.encode(encoder, multigrid, buffers[input], buffers[output], cycles);
                     // The cycle binds its own buffers, and a one-level hierarchy never returns to the result.
                     [encoder setBuffer:buffers[output] offset:0 atIndex:output];
                 } else {
-                    [encoder setComputePipelineState:incomplete];
+                    [encoder setComputePipelineState:incomplete[nearColumns]];
                     for (int slot : {15, 16, 19}) [encoder setBuffer:buffers[slot] offset:0 atIndex:slot];
                     [encoder setBuffer:buffers[input] offset:0 atIndex:21];
                     [encoder setBuffer:buffers[output] offset:0 atIndex:22];
@@ -559,9 +571,11 @@ int upload(Context& gpu, const LduMatrix& A, const Method& method, double sign, 
     if (gpu.rowsId != id) {
         gpu.rowsId = 0;
         auto offsets = gpu.reserve<int>(0, n + 1);
-        auto cols = gpu.reserve<int>(1, entries);
+        gpu.nearColumns = columnsAreNear(m.addr, n);
+        void* cols = gpu.nearColumns ? static_cast<void*>(gpu.reserve<short>(1, entries))
+                                     : gpu.reserve<int>(1, entries);
         parallel_for(n + 1, [=](label i) { offsets[i] = m.addr.rowOffsets[i]; });
-        parallel_for(entries, [=](label j) { cols[j] = m.addr.rowCols[j]; });
+        copyColumns(m.addr, n, gpu.nearColumns, cols);
         gpu.rowsId = id;
     }
     sameOffDiagonals = sameOffDiagonals && gpu.sign == sign;
@@ -718,7 +732,7 @@ SolverPerformance MetalLinearSolver::solve(const LduMatrix& A, Span<scalar> x, S
             gamg_->updateMatrices(A);
             stats.hierarchySeconds += lap();
             gpu.cycle.setup(gpu.device, *gamg_, controls_.metalCoarseScale, sign, gpu.buffers[0], gpu.buffers[1],
-                            gpu.buffers[2], gpu.buffers[3]);
+                            gpu.buffers[2], gpu.buffers[3], gpu.nearColumns);
             gpu.cycleMatrix.constant = std::make_unique<ConstantMode>(A, tmp);
             gpu.cycleMatrix.set(A, *gamg_, controls_.metalCoarseScale);
             stats.cycleSeconds += lap();
@@ -728,6 +742,7 @@ SolverPerformance MetalLinearSolver::solve(const LduMatrix& A, Span<scalar> x, S
             stats.levels = gpu.cycle.levels();
             stats.regularRows = gpu.cycle.regularRows();
             stats.splitLevels = gpu.cycle.splitLevels();
+            stats.nearLevels = gpu.cycle.nearLevels();
             constant = gpu.cycleMatrix.constant.get();
         }
 

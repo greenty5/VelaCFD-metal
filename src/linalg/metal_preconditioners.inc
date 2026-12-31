@@ -20,7 +20,7 @@ kernel void incomplete(device const State& state [[buffer(6)]],
     device const float* a = args.w ? transposed : values;
     float s = 0;
     for (int j = offsets[i]; j < offsets[i+1]; ++j) {
-        int col = cols[j];
+        int col = column(cols, i, j);
         if (stage == 0) {
             if (color[col] < args.y) s += values[j]*transposed[j]*inverse[col];
         } else if (stage == 1 ? color[col] < args.y : color[col] > args.y) {
@@ -52,7 +52,7 @@ inline float subtractNeighbours(float s, int row, device const int* offsets, dev
     } else {
         int end = offsets[row+1];
         if (end < 0) end = ~end;
-        for (int j = first; j < end; ++j) s -= values[j]*x(cols[j]);
+        for (int j = first; j < end; ++j) s -= values[j]*x(column(cols, row, j));
     }
     return s;
 }

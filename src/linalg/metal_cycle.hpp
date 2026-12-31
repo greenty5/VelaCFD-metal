@@ -4,7 +4,9 @@
 #import <Metal/Metal.h>
 
 #include <algorithm>
+#include <array>
 #include <cmath>
+#include <cstdlib>
 #include <stdexcept>
 #include <utility>
 #include <vector>
@@ -13,6 +15,35 @@
 #include "vela/linalg/gamg.hpp"
 
 namespace vela::linalg {
+
+// The GPU stores columns as 16-bit distances from their rows where all fit.
+constexpr int farthestColumn = 32767;
+
+template <class Addressing>
+bool columnsAreNear(const Addressing& a, int n) {
+    return parallel_max<label>(
+               n,
+               [=](label row) {
+                   label far = 0;
+                   for (label j = a.rowOffsets[row]; j < a.rowOffsets[row + 1]; ++j)
+                       far = std::max(far, std::abs(a.rowCols[j] - row));
+                   return far;
+               },
+               0) <= farthestColumn;
+}
+
+template <class Addressing>
+void copyColumns(const Addressing& a, int n, bool near, void* out) {
+    if (!near) {
+        int* cols = static_cast<int*>(out);
+        parallel_for(a.rowOffsets[n], [=](label j) { cols[j] = a.rowCols[j]; });
+        return;
+    }
+    short* cols = static_cast<short*>(out);
+    parallel_for(n, [=](label row) {
+        for (label j = a.rowOffsets[row]; j < a.rowOffsets[row + 1]; ++j) cols[j] = short(a.rowCols[j] - row);
+    });
+}
 
 // Symmetric V-cycle on the GPU, using the CPU hierarchy's aggregation and
 // Galerkin matrices. Upload only during setup; no CPU access to vectors
@@ -26,6 +57,7 @@ class MetalCycle {
         Buffer b, x, y;
         float bound = 2;     // Gershgorin bound of the Jacobi-scaled matrix
         bool split = false;  // restriction to this level in two dispatches
+        bool near = false;   // 16-bit cols
     };
     std::vector<Level> levels_;
     id<MTLDevice> device_;
@@ -115,7 +147,10 @@ class MetalCycle {
         const int entries = m.addr.rowOffsets[n];
         if (!sameMaps) {
             std::copy_n(m.addr.rowOffsets, n + 1, allocate<int>(level.offsets, n + 1));
-            std::copy_n(m.addr.rowCols, entries, allocate<int>(level.cols, entries));
+            level.near = columnsAreNear(m.addr, n);
+            void* cols = level.near ? static_cast<void*>(allocate<short>(level.cols, entries))
+                                    : allocate<int>(level.cols, entries);
+            copyColumns(m.addr, n, level.near, cols);
         }
         float* a = allocate<float>(level.values, entries);
         float* d = allocate<float>(level.diag, n);
@@ -139,6 +174,10 @@ class MetalCycle {
 public:
     int regularRows() const { return regular_; }
     int levels() const { return int(levels_.size()); }
+    // The coarsest level holds a dense inverse without columns.
+    int nearLevels() const {
+        return int(std::count_if(levels_.begin(), levels_.end() - 1, [](const Level& level) { return level.near; }));
+    }
     int splitLevels() const {
         return int(std::count_if(levels_.begin(), levels_.end(), [](const Level& level) { return level.split; }));
     }
@@ -147,7 +186,7 @@ public:
     // compose the pairings. The Galerkin matrices stay those of the maps.
     // The finest matrix shares the signed CSR buffers of the Krylov solver.
     void setup(id<MTLDevice> device, const GAMGHierarchy& hierarchy, double coarseScale, double sign,
-               Buffer fineOffsets, Buffer fineCols, Buffer fineValues, Buffer fineDiag) {
+               Buffer fineOffsets, Buffer fineCols, Buffer fineValues, Buffer fineDiag, bool nearColumns) {
         device_ = device;
         // Maps and addressing stay on the GPU until the mesh is agglomerated again.
         const bool sameMaps = mapsId_ == hierarchy.mapsId();
@@ -184,6 +223,7 @@ public:
                 if (n > 4096 && !sameMaps) markRows(v.matrix);
                 level.offsets = regular_ ? fineStarts_ : fineOffsets;
                 level.cols = fineCols;
+                level.near = nearColumns;
                 level.values = fineValues;
                 level.diag = fineDiag;
             }
@@ -194,8 +234,10 @@ public:
     // Two steps of the optimal fourth-kind Chebyshev polynomial (Lottes, 2022)
     // before and after each coarse correction. It needs no lower eigenvalue
     // bound, and equal polynomials on both sides keep the cycle symmetric.
-    // Returns the number of dispatches.
-    int encode(id<MTLComputeCommandEncoder> encoder, Buffer rhs, Buffer result, int cycles) const {
+    // pipelines: for 32-bit columns and 16-bit distances. Returns the number of
+    // dispatches.
+    int encode(id<MTLComputeCommandEncoder> encoder, const std::array<id<MTLComputePipelineState>, 2>& pipelines,
+               Buffer rhs, Buffer result, int cycles) const {
         // Stage numbers match multigrid in metal_preconditioners.inc.
         enum Stage { FromZero, First, Second, FirstUp, SecondUp, Restrict, Direct, Residual, Sum };
         constexpr float beta1 = 1.02387288f, beta2 = 1.26408905f;
@@ -210,6 +252,7 @@ public:
             [encoder memoryBarrierWithScope:MTLBarrierScopeBuffers];
             ++launches;
         };
+        [encoder setComputePipelineState:pipelines[0]];
         [encoder setBytes:&params_ length:sizeof(params_) atIndex:18];
         // Unused buffer arguments must still be bound.
         for (int slot : {16, 17, 22, 23, 24, 26, 28, 29, 30}) bind(slot, rhs);
@@ -230,6 +273,7 @@ public:
             const auto& a = levels_[i];
             const float poly[] = {0, 4 * beta1 / (3 * a.bound), beta2 / (5 * beta1), 12 * beta2 / (5 * a.bound)};
             [encoder setBytes:poly length:sizeof(poly) atIndex:16];
+            [encoder setComputePipelineState:pipelines[a.near]];
             bind(21, i ? a.b : rhs);
             bind(23, a.offsets);
             bind(24, a.cols);
