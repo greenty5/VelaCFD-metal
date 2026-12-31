@@ -668,6 +668,11 @@ IncompressibleSolver::IncompressibleSolver(const std::string& caseDir, std::ostr
     // Fields that boundary conditions may look up (totalPressure reads U and
     // phi, turbulence inlet conditions read U, ...).
     if (hasPressure()) ctx_->registry().add(*p_);
+    // A SIMPLEC iteration takes grad(p) of the same p five times (kept: 32 MB
+    // per million cells). In PIMPLE, where p changes with every
+    // non-orthogonal corrector, the comparisons cost as much as they save.
+    if (algorithm_ == "SIMPLE" && hasPressure() && !compressible_ && !setup_.twoPhase && !setup_.passive)
+        ctx_->registry().keepGradient(*p_);
     ctx_->registry().add(*U_);
     ctx_->registry().add(*phi_);
 
@@ -1256,10 +1261,14 @@ std::unique_ptr<fv::fvVectorMatrix> IncompressibleSolver::assembleMomentum(bool 
 fv::fvVectorMatrix IncompressibleSolver::momentumStress(fv::volVectorField& U) { return turbulence_->divDevReff(U); }
 
 void IncompressibleSolver::solveMomentum(fv::fvVectorMatrix& UEqn, bool finalIter) {
-    auto gradp = fv::fvc::grad(*p_, schemes_.grad("grad(" + p_->name() + ")"));
-    Array<Vec3>& g = gradp.internal();
-    Vec3* pg = g.data();
-    parallel_for(g.size(), VELA_LAMBDA(label c) { pg[c] = -pg[c]; });
+    Array<Vec3> g;
+    {
+        const auto gradp = fv::fvc::gradShared(*p_, schemes_.grad("grad(" + p_->name() + ")"));
+        const Vec3* gp = gradp->internal().data();
+        g = Array<Vec3>(gradp->internal().size());
+        Vec3* pg = g.data();
+        parallel_for(g.size(), VELA_LAMBDA(label c) { pg[c] = -gp[c]; });
+    }
     const std::string name = finalIter ? U_->name() + "Final" : U_->name();
     profileMark("momentum assembly");
     logSolve(UEqn.solve(linearSolver(name), g));
@@ -2155,8 +2164,8 @@ void IncompressibleSolver::correctPressure(fv::fvVectorMatrix& UEqn, const Press
                 if (skd) d += skd[f];
                 ph[f] += v.active(f) * d * sg[f] * v.m.magSf[f];
             });
-        const auto gp = fv::fvc::grad(p, gradP);
-        const Vec3* g = gp.internal().data();
+        const auto gp = fv::fvc::gradShared(p, gradP);
+        const Vec3* g = gp->internal().data();
         Vec3* hb = HbyA.internal().data();
         parallel_for(nc, VELA_LAMBDA(label c) { hb[c] -= (ri[c] - ti[c]) * g[c]; });
     }
@@ -2290,8 +2299,8 @@ void IncompressibleSolver::correctPressure(fv::fvVectorMatrix& UEqn, const Press
 
     // Momentum corrector.
     {
-        const auto gp = fv::fvc::grad(p, gradP);
-        const Vec3* g = gp.internal().data();
+        const auto gp = fv::fvc::gradShared(p, gradP);
+        const Vec3* g = gp->internal().data();
         const Vec3* hb = HbyA.internal().data();
         const scalar* rt = rAtU->internal().data();
         Vec3* u = U.internal().data();
@@ -2307,7 +2316,7 @@ void IncompressibleSolver::correctPressure(fv::fvVectorMatrix& UEqn, const Press
         // operator=); a condition evaluated before another patch and
         // sampling it (mapped nearestPatchFace) sees those values.
         {
-            const Vec3* gb = gp.boundary().data();
+            const Vec3* gb = gp->boundary().data();
             const Vec3* hbb = HbyA.boundary().data();
             const scalar* rtb = rAtU->boundary().data();
             Array<Vec3> rhs(U.boundary().size());

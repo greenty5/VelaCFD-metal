@@ -9,6 +9,7 @@
 #include <memory>
 #include <set>
 #include <string>
+#include <typeinfo>
 #include <utility>
 #include <vector>
 
@@ -144,6 +145,25 @@ public:
     // the mesh between iterations). Otherwise a moving mesh recomputes.
     void setGradCacheAcrossMotion(bool b) { gradCacheAcrossMotion_ = b; }
     bool gradCacheAcrossMotion() const { return gradCacheAcrossMotion_; }
+
+    // The last gradient of a field, kept by its solver between uses
+    // (fvc::gradShared). It is used again only while the field's cell and
+    // boundary values, the scheme and the geometry are all equal, so nothing
+    // has to announce a change. Unlike cachedNames_, it never changes a result.
+    struct KeptGrad {
+        virtual ~KeptGrad() = default;
+        long long hits = 0;
+    };
+    template <class T>
+    void keepGradient(const VolField<T>& f) {
+        keptGrads_[&f] = {&typeid(T), nullptr};
+    }
+    // The slot of a kept field, null for the others.
+    template <class T>
+    std::unique_ptr<KeptGrad>* keptGradient(const VolField<T>& f) {
+        const auto it = keptGrads_.find(&f);
+        return it != keptGrads_.end() && *it->second.first == typeid(T) ? &it->second.second : nullptr;
+    }
 
     void setTime(double t) { time_ = t; }
     double time() const { return time_; }
@@ -408,6 +428,7 @@ private:
     std::set<std::string> cachedNames_;
     bool gradCacheAcrossMotion_ = false;
     std::map<std::string, CachedGrad> gradCache_;
+    std::map<const void*, std::pair<const std::type_info*, std::unique_ptr<KeptGrad>>> keptGrads_;
     RegionPatchValuesFn regionPatchValues_;
     MappedFluxFn mappedFlux_;
     FilmPatchFn filmPatchData_;

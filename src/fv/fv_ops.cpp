@@ -1732,6 +1732,53 @@ Array<T> pointLinearCorrection(const VolField<T>& vf) {
     return Array<T>(corr);
 }
 
+// Ghost and boundary values of the gradient g of vf from its cell values.
+// vb: the boundary values of vf that g was computed with.
+template <class T>
+void gradBoundary(const VolField<T>& vf, const T* vb, VolField<GradType<T>>& g) {
+    const FvContext& ctx = vf.context();
+    const FvView v = ctx.view();
+    const T* vi = vf.internal().data();
+    // Coupled patches: the gradient across the coupling (OpenFOAM evaluates
+    // the gradient's coupled patch fields, i.e. the neighbour's gradient).
+    ctx.fillGhosts(g.internal().data());
+    gradBoundaryKernel(v, vi, vb, g.internal().data(), g.boundary().data());
+    // Constraint patches start from the gradient's own transformed value.
+    for (label i = 0; i < g.nPatches(); ++i) {
+        const PatchField<GradType<T>>& gp = g.patchField(i);
+        const std::string t = gp.type();
+        if (gp.size() == 0 || !(t == "symmetryPlane" || t == "symmetry" || t == "wedge")) continue;
+        gp.evaluate(g.internal().data(), g.boundary().data());
+        const PatchField<T>& pf = vf.patchField(i);
+        std::unique_ptr<Array<T>> snb;
+        if (!pf.snGradFromValue()) {
+            snb = std::make_unique<Array<T>>(ctx.nBoundaryFaces());
+            pf.snGrad(vi, snb->data());
+        }
+        gradConstraintPatchKernel(v, pf.start(), pf.size(), snb ? snb->data() : nullptr, vi, vb, g.boundary().data());
+    }
+    // Other patches whose snGrad is not (face - cell)*deltaCoeffs
+    // (inletOutlet): the normal component is that snGrad.
+    std::unique_ptr<Array<T>> snb;
+    for (label i = 0; i < g.nPatches(); ++i) {
+        const PatchField<T>& pf = vf.patchField(i);
+        if (pf.size() > 0 && io::v2412Dialect() && pf.type() == "overset") {
+            gradCellValuePatchKernel<T>(v, pf.start(), pf.size(), g.internal().data(), g.boundary().data());
+            continue;
+        }
+        if (pf.size() == 0 || pf.snGradFromValue() || pf.isEmpty()) continue;
+        const std::string t = g.patchField(i).type();
+        if (t == "symmetryPlane" || t == "symmetry" || t == "wedge") continue;
+        if (pf.snGradZero()) {
+            gradZeroSnGradPatchKernel<T>(v, pf.start(), pf.size(), g.internal().data(), g.boundary().data());
+            continue;
+        }
+        if (!snb) snb = std::make_unique<Array<T>>(ctx.nBoundaryFaces());
+        pf.snGrad(vi, snb->data());
+        gradConstraintPatchKernel(v, pf.start(), pf.size(), snb->data(), vi, vb, g.boundary().data());
+    }
+}
+
 template <class T>
 VolField<GradType<T>> gradUncached(const VolField<T>& vf, const GradScheme& s) {
     vf.updateGhosts();
@@ -1873,44 +1920,7 @@ VolField<GradType<T>> gradUncached(const VolField<T>& vf, const GradScheme& s) {
         cellLimitKernel(v, vi, vb, s.limitCoeff, small, g.internal().data());
         interp();
     }
-    // Coupled patches: the gradient across the coupling (OpenFOAM evaluates
-    // the gradient's coupled patch fields, i.e. the neighbour's gradient).
-    ctx.fillGhosts(g.internal().data());
-    gradBoundaryKernel(v, vi, vb, g.internal().data(), g.boundary().data());
-    // Constraint patches start from the gradient's own transformed value.
-    for (label i = 0; i < g.nPatches(); ++i) {
-        const PatchField<GradType<T>>& gp = g.patchField(i);
-        const std::string t = gp.type();
-        if (gp.size() == 0 || !(t == "symmetryPlane" || t == "symmetry" || t == "wedge")) continue;
-        gp.evaluate(g.internal().data(), g.boundary().data());
-        const PatchField<T>& pf = vf.patchField(i);
-        std::unique_ptr<Array<T>> snb;
-        if (!pf.snGradFromValue()) {
-            snb = std::make_unique<Array<T>>(ctx.nBoundaryFaces());
-            pf.snGrad(vi, snb->data());
-        }
-        gradConstraintPatchKernel(v, pf.start(), pf.size(), snb ? snb->data() : nullptr, vi, vb, g.boundary().data());
-    }
-    // Other patches whose snGrad is not (face - cell)*deltaCoeffs
-    // (inletOutlet): the normal component is that snGrad.
-    std::unique_ptr<Array<T>> snb;
-    for (label i = 0; i < g.nPatches(); ++i) {
-        const PatchField<T>& pf = vf.patchField(i);
-        if (pf.size() > 0 && io::v2412Dialect() && pf.type() == "overset") {
-            gradCellValuePatchKernel<T>(v, pf.start(), pf.size(), g.internal().data(), g.boundary().data());
-            continue;
-        }
-        if (pf.size() == 0 || pf.snGradFromValue() || pf.isEmpty()) continue;
-        const std::string t = g.patchField(i).type();
-        if (t == "symmetryPlane" || t == "symmetry" || t == "wedge") continue;
-        if (pf.snGradZero()) {
-            gradZeroSnGradPatchKernel<T>(v, pf.start(), pf.size(), g.internal().data(), g.boundary().data());
-            continue;
-        }
-        if (!snb) snb = std::make_unique<Array<T>>(ctx.nBoundaryFaces());
-        pf.snGrad(vi, snb->data());
-        gradConstraintPatchKernel(v, pf.start(), pf.size(), snb->data(), vi, vb, g.boundary().data());
-    }
+    gradBoundary(vf, vb, g);
     return g;
 }
 
@@ -1986,6 +1996,71 @@ VolField<GradType<T>> grad(const VolField<T>& vf, const GradScheme& s) {
     return g;
 }
 
+namespace {
+template <class T>
+struct KeptGradOf : FieldRegistry::KeptGrad {
+    GradScheme scheme;
+    std::uint64_t geometry = 0;
+    Array<T> internal, boundary;  // the values of the field, ghosts included
+    std::shared_ptr<VolField<GradType<T>>> grad;
+};
+
+template <class T>
+bool equalValues(const Array<T>& a, const Array<T>& b) {
+    if (a.size() != b.size()) return false;
+    constexpr label n = sizeof(T) / sizeof(scalar);
+    const scalar* pa = reinterpret_cast<const scalar*>(a.data());
+    const scalar* pb = reinterpret_cast<const scalar*>(b.data());
+    // A changed field nearly always differs in its first cells.
+    const label size = n * static_cast<label>(a.size()), head = std::min<label>(size, 1024);
+    const auto differ = [&](label from, label to) {
+        return parallel_sum<label>(to - from, VELA_LAMBDA(label i) { return label(pa[from + i] != pb[from + i]); }) > 0;
+    };
+    return !differ(0, head) && !differ(head, size);
+}
+
+template <class T>
+void copyValues(Array<T>& dst, const Array<T>& src) {
+    if (dst.size() != src.size()) dst = Array<T>(src.size());
+    constexpr label n = sizeof(T) / sizeof(scalar);
+    const label size = n * static_cast<label>(src.size());
+    linalg::copy(Span<scalar>(reinterpret_cast<scalar*>(dst.data()), size),
+                 Span<const scalar>(reinterpret_cast<const scalar*>(src.data()), size));
+}
+
+// grad(vf, s), from the registry's kept gradient if the field has one. The
+// boundary values are computed every time: they also depend on the patch
+// coefficients (fixedFluxPressure's gradient).
+template <class T>
+std::shared_ptr<const VolField<GradType<T>>> gradKept(const VolField<T>& vf, const GradScheme& s) {
+    using G = VolField<GradType<T>>;
+    const FvContext& ctx = vf.context();
+    FieldRegistry& reg = ctx.registry();
+    std::unique_ptr<FieldRegistry::KeptGrad>* slot = reg.keptGradient(vf);
+    // faceLimited reads the patch types, overset meshes interpolate the
+    // result, and other processes may see different values.
+    if (!slot || s.faceLimited || ctx.overset() || dist::active() || reg.cached("grad(" + vf.name() + ")"))
+        return std::make_shared<const G>(grad(vf, s));
+    if (!*slot) *slot = std::make_unique<KeptGradOf<T>>();
+    auto& k = static_cast<KeptGradOf<T>&>(**slot);
+    if (k.grad.use_count() > 1) return std::make_shared<const G>(grad(vf, s));  // still read by a caller
+    vf.updateGhosts();
+    if (k.grad && sameScheme(k.scheme, s) && k.geometry == ctx.mesh().geometryVersion() &&
+        equalValues(k.boundary, vf.boundary()) && equalValues(k.internal, vf.internal())) {
+        gradBoundary(vf, vf.boundary().data(), *k.grad);
+        ++k.hits;
+        return k.grad;
+    }
+    k.grad.reset();
+    k.grad = std::make_shared<G>(grad(vf, s));
+    k.scheme = s;
+    k.geometry = ctx.mesh().geometryVersion();
+    copyValues(k.internal, vf.internal());
+    copyValues(k.boundary, vf.boundary());
+    return k.grad;
+}
+}  // namespace
+
 template <class T>
 std::shared_ptr<const VolField<GradType<T>>> gradShared(const VolField<T>& vf, const GradScheme& s) {
     using G = VolField<GradType<T>>;
@@ -1996,11 +2071,11 @@ std::shared_ptr<const VolField<GradType<T>>> gradShared(const VolField<T>& vf, c
     for (GradReuse* r = GradReuse::innermost(); r; r = r->outer()) {
         if (!r->lists(&vf)) continue;
         if (auto g = r->find(&vf, s)) return std::static_pointer_cast<const G>(g);
-        auto g = std::make_shared<const G>(grad(vf, s));
+        auto g = gradKept(vf, s);
         r->add(&vf, s, g);
         return g;
     }
-    return std::make_shared<const G>(grad(vf, s));
+    return gradKept(vf, s);
 }
 
 template <class T>

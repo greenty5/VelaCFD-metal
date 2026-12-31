@@ -124,10 +124,87 @@ void testGradConvergence() {
     }
 }
 
+// A kept gradient equals a computed one after every kind of change, and is
+// used again only when nothing that its cell values depend on has changed.
+void testKeptGradient() {
+    test::Case c(test::distortedBox(12, 11, 10, 0.08));
+    volScalarField p(*c.ctx, "p", test::cellValues<scalar>(c, linearPhi), test::fixedValueSpecs<scalar>(c, linearPhi));
+    FieldRegistry& reg = c.ctx->registry();
+    GradScheme gauss, limited;
+    limited.cellLimited = true;
+    const auto same = [&](const GradScheme& s) {
+        const auto kept = fvc::gradShared(p, s);
+        const auto g = fvc::grad(p, s);
+        const auto a = kept->internalToHost(), b = g.internalToHost();
+        const auto ab = kept->boundaryToHost(), bb = g.boundaryToHost();
+        bool equal = a.size() == b.size() && ab.size() == bb.size();
+        for (std::size_t i = 0; equal && i < a.size(); ++i) equal = mag(a[i] - b[i]) == 0;
+        for (std::size_t i = 0; equal && i < ab.size(); ++i) equal = mag(ab[i] - bb[i]) == 0;
+        return equal;
+    };
+    CHECK(same(gauss));
+    CHECK(reg.keptGradient(p) == nullptr);
+    reg.keepGradient(p);
+    const auto hits = [&] { return (*reg.keptGradient(p))->hits; };
+    CHECK(same(gauss) && hits() == 0);
+    CHECK(same(gauss) && hits() == 1);
+    CHECK(same(limited) && hits() == 1);
+    CHECK(same(gauss) && hits() == 1);
+    // One value, changed without any notice, in the last cell and then on
+    // the last boundary face.
+    auto v = p.internalToHost();
+    v.back() += scalar(0.25);
+    p.internal().assign(v);
+    CHECK(same(gauss) && hits() == 1);
+    CHECK(same(gauss) && hits() == 2);
+    auto b = p.boundaryToHost();
+    b.back() += scalar(0.25);
+    p.boundary().assign(b);
+    CHECK(same(gauss) && hits() == 2);
+    CHECK(same(gauss) && hits() == 3);
+    // A gradient that a caller still holds is not touched.
+    const auto held = fvc::gradShared(p, gauss);
+    const auto before = held->internalToHost();
+    CHECK(hits() == 4);
+    v.front() += 1;
+    p.internal().assign(v);
+    CHECK(same(gauss) && hits() == 4);
+    const auto after = held->internalToHost();
+    bool equal = true;
+    for (std::size_t i = 0; i < before.size(); ++i) equal = equal && mag(before[i] - after[i]) == 0;
+    CHECK(equal);
+}
+
+// The boundary gradient follows the patch coefficients (fixedFluxPressure
+// changes its gradient while the stored values stay).
+void testKeptGradientPatchCoefficients() {
+    test::Case c(makeBoxMesh(5, 4, 3));
+    auto specs = test::fixedValueSpecs<scalar>(c, linearPhi);
+    specs[0].type = "fixedGradient";
+    specs[0].gradient.assign(specs[0].value.size(), scalar(2));
+    volScalarField p(*c.ctx, "p", test::cellValues<scalar>(c, linearPhi), specs);
+    c.ctx->registry().keepGradient(p);
+    const auto first = fvc::gradShared(p)->boundaryToHost();
+    auto* mixed = dynamic_cast<MixedPatchField<scalar>*>(&p.patchField(0));
+    CHECK(mixed != nullptr);
+    mixed->refGrad().assign(std::vector<scalar>(specs[0].value.size(), scalar(7)));
+    const auto kept = fvc::gradShared(p)->boundaryToHost();
+    const auto g = fvc::grad(p).boundaryToHost();
+    CHECK((*c.ctx->registry().keptGradient(p))->hits == 1);
+    double err = 0, change = 0;
+    for (std::size_t i = 0; i < g.size(); ++i) {
+        err = std::max(err, double(mag(kept[i] - g[i])));
+        change = std::max(change, double(mag(kept[i] - first[i])));
+    }
+    CHECK(err == 0 && change > 1);
+}
+
 void run() {
     testLinearExactness();
     testBoundaryGradient();
     testCellLimited();
+    testKeptGradient();
+    testKeptGradientPatchCoefficients();
     if (test::tol(1, 0) == 1) testGradConvergence();
 }
 
