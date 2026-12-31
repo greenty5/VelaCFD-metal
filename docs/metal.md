@@ -98,7 +98,19 @@ DILU if the diagonal needs many times more iterations, as with large time steps.
 the GAMG preconditioner. In single runs during development, values from 1.35 to 1.65 gave times within about 7% of each
 other on the meshes below. The sweep and smoother entries of GAMG do not apply to the Metal cycle.
 
-Set `VELA_METAL_PROFILE=1` to print the iterations, dispatches and GPU time of every solve.
+Set `VELA_METAL_PROFILE=1` to print the iterations, dispatches and times of every solve, in seconds:
+
+| Entry | Time spent on |
+|---|---|
+| `gpu_s` | execution on the GPU |
+| `encode_s`, `wait_s` | encoding the GPU commands; waiting for the GPU beyond its execution time |
+| `matrix_s` | gathering the matrix rows and converting them to single precision |
+| `hierarchy_s` | GAMG: updating the coarse matrices, and building the hierarchy in the first solve |
+| `cycle_s` | GAMG: converting the coarse levels, eigenvalue bounds and the constant part of the error |
+| `residual_s` | double-precision residuals and updates of the solution |
+| `solve_s` | the whole solve; the remainder is mostly the shader compilation in the first solve |
+
+`VELA_PROFILE=1` prints the times of the other phases, such as the matrix assembly.
 
 ## Accuracy
 

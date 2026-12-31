@@ -13,6 +13,7 @@
 #include <limits>
 #include <stdexcept>
 #include <string>
+#include <utility>
 
 #include "metal_cycle.hpp"
 #include "vela/core/exec.hpp"
@@ -395,10 +396,12 @@ struct Context {
             const auto submitted = stats ? Clock::now() : Clock::time_point{};
             [command waitUntilCompleted];
             if (stats) {
+                const double gpuTime = command.GPUEndTime - command.GPUStartTime;
                 ++stats->batches;
                 stats->dispatches += launches;
                 stats->encodeSeconds += std::chrono::duration<double>(submitted - start).count();
-                stats->gpuSeconds += command.GPUEndTime - command.GPUStartTime;
+                stats->gpuSeconds += gpuTime;
+                stats->waitSeconds += std::chrono::duration<double>(Clock::now() - submitted).count() - gpuTime;
             }
             if (command.status != MTLCommandBufferStatusCompleted) throw std::runtime_error("Metal command failed");
         } while (!state->steps && k < limit);
@@ -581,10 +584,23 @@ double residualNoise(const LduMatrix& A, Span<const scalar> x, Span<const scalar
 }
 
 void printProfile(const std::string& name, const MetalStats& s) {
-    std::printf("MetalProfile %s levels=%d iterations=%d dispatches=%d precon=%d batches=%d gpu_s=%.9g encode_s=%.9g\n",
-                name.c_str(), s.levels, s.iterations, s.dispatches, s.preconditionerDispatches, s.batches, s.gpuSeconds,
-                s.encodeSeconds);
+    std::printf(
+        "MetalProfile %s levels=%d iterations=%d dispatches=%d precon=%d batches=%d gpu_s=%.9g encode_s=%.9g "
+        "wait_s=%.9g matrix_s=%.9g hierarchy_s=%.9g cycle_s=%.9g residual_s=%.9g solve_s=%.9g\n",
+        name.c_str(), s.levels, s.iterations, s.dispatches, s.preconditionerDispatches, s.batches, s.gpuSeconds,
+        s.encodeSeconds, s.waitSeconds, s.matrixSeconds, s.hierarchySeconds, s.cycleSeconds, s.residualSeconds,
+        s.solveSeconds);
 }
+
+// Seconds since the construction or the last call.
+struct Lap {
+    using Clock = std::chrono::steady_clock;
+    Clock::time_point last = Clock::now();
+    double operator()() {
+        const auto now = Clock::now();
+        return std::chrono::duration<double>(now - std::exchange(last, now)).count();
+    }
+};
 
 // Collects statistics for one solve: the caller's, or local ones to print
 // with VELA_METAL_PROFILE=1.
@@ -625,23 +641,28 @@ SolverPerformance MetalLinearSolver::solve(const LduMatrix& A, Span<scalar> x, S
     @autoreleasepool {
         const Method method(controls_);
         requireSupported(A, method, controls_);
+        Lap total;
         static thread_local Context gpu;
         StatsScope scope;
         auto& stats = scope.stats();
         const int n = A.nCells();
         stats.maxGroups = std::max(stats.maxGroups, method.singleGroup(n) ? 1 : (n - 1) / 256 + 1);
+        Lap lap;
         A.cacheRowValues();
         const double sign = A.view().diag[0] > 0 ? 1 : -1;
         const int colors = upload(gpu, A, method, sign, sameOffDiagonals_);
+        stats.matrixSeconds += lap();
 
         Array<scalar> ax(n), tmp(n);
         if (stats.validateSpmv) {
             const double error = spmvError(gpu, A, sign, ax, tmp);
             if (!(error <= 1e-5)) throw std::runtime_error("Metal SpMV disagrees with A.Amul");
             stats.maxSpmvError = std::max(stats.maxSpmvError, error);
+            lap();
         }
         A.Amul(ax.span(), x);
         const double nf = normFactor(A, x, b, ax.cspan(), tmp.span());
+        stats.residualSeconds += lap();
 
         SolverPerformance perf;
         perf.solverName = controls_.solver;
@@ -651,11 +672,13 @@ SolverPerformance MetalLinearSolver::solve(const LduMatrix& A, Span<scalar> x, S
             if (!gamg_) gamg_ = GAMGHierarchy::shared(controls_);
             GAMGHierarchy::acquire(gamg_, A.addressing());
             gamg_->updateMatrices(A);
+            stats.hierarchySeconds += lap();
             gpu.cycle.setup(gpu.device, *gamg_, controls_.metalCoarseScale, sign, gpu.buffers[0], gpu.buffers[1],
                             gpu.buffers[2], gpu.buffers[3]);
             stats.levels = gpu.cycle.levels();
             stats.regularRows = gpu.cycle.regularRows();
             constant = std::make_unique<ConstantMode>(A, tmp);
+            stats.cycleSeconds += lap();
         }
 
         auto rhs = gpu.reserve<float>(4, n);
@@ -666,6 +689,8 @@ SolverPerformance MetalLinearSolver::solve(const LduMatrix& A, Span<scalar> x, S
         int full = 0, stalled = 0;
         bool reached = false;
         auto finish = [&](bool converged) {
+            stats.residualSeconds += lap();
+            stats.solveSeconds += total();
             perf.converged = converged;
             ++stats.systems;
             stats.maxResidual = std::max(stats.maxResidual, perf.finalResidual);
@@ -713,9 +738,11 @@ SolverPerformance MetalLinearSolver::solve(const LduMatrix& A, Span<scalar> x, S
             const double need = 0.5 * std::max<double>(controls_.tolerance, controls_.relTol * perf.initialResidual) /
                                 perf.finalResidual;
             const double reduction = need < (method.pressure() ? 1e-2 : 1e-3) ? 1e-2 : need;
+            stats.residualSeconds += lap();
             const int steps = method.singleGroup(n) ? gpu.dispatch(n, limit)
                                                     : gpu.dispatchMulti(n, limit, method.mode, colors, method.precon,
                                                                         controls_.nVcycles, outer == 0, reduction);
+            lap();
             reached = steps < limit && !(method.mode == Context::BiCG && steps == bicgRestart);
             if (!outer) ++stats.gpuSystems;
             ++stats.corrections;

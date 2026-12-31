@@ -19,6 +19,13 @@ struct MetalStats {
     int preconditionerDispatches = 0;
     double encodeSeconds = 0;
     double gpuSeconds = 0;
+    // Wall time of the other parts of the solve, on the CPU.
+    double waitSeconds = 0;       // for the GPU, beyond its execution time
+    double matrixSeconds = 0;     // row values and their conversion to FP32
+    double hierarchySeconds = 0;  // GAMG coarse matrices
+    double cycleSeconds = 0;      // conversion of the coarse levels, eigenvalue bounds, constant mode
+    double residualSeconds = 0;   // FP64 residuals and updates of the solution
+    double solveSeconds = 0;      // all of the above and the rest
     int maxGroups = 0;
     bool validateSpmv = true;
     int gpuSystems = 0;

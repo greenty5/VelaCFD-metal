@@ -49,6 +49,11 @@ void checkSolver(const std::string& method, const char* option, int cycles = 1) 
         metalStats = nullptr;
         CHECK(perf.converged);
         CHECK(stats.gpuSystems == 1);
+        CHECK(stats.matrixSeconds > 0 && stats.residualSeconds > 0);
+        CHECK((stats.cycleSeconds > 0) == (c.preconditioner == "GAMG"));
+        CHECK(stats.matrixSeconds + stats.hierarchySeconds + stats.cycleSeconds + stats.residualSeconds +
+                  stats.encodeSeconds + stats.gpuSeconds + stats.waitSeconds <=
+              stats.solveSeconds);
         CHECK(stats.maxGroups == (pressure && c.preconditioner == "diagonal" && n <= 512 ? 1 : (n + 255) / 256));
         // 27 cells are solved by the dense coarsest inverse alone.
         if (c.preconditioner == "GAMG") CHECK(side == 3 ? stats.iterations <= 2 * stats.corrections : stats.levels > 1);
