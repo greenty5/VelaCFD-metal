@@ -80,8 +80,10 @@ solvers
 OMP_NUM_THREADS=5 build-metal/vela -case path/to/case
 ```
 
-Use one thread for meshes of a few thousand cells. For larger ones, start with the number of cores in the fastest
-class, `sysctl -n hw.perflevel0.physicalcpu`: 5 on the M5 Pro, where 10 threads were slower than 5.
+Use one thread for meshes of up to about ten thousand cells: on 12,225 cells, 15 threads took three times as long as
+one. For larger ones, start with the number of cores in the fastest class, `sysctl -n hw.perflevel0.physicalcpu`: 5 on
+the M5 Pro. Near a million cells use more: 12 of its 15 cores were the fastest or level with 15. The thread count
+changes the order of the sums, and so the iteration counts slightly.
 
 | Solver | Field | `preconditioner` |
 |---|---|---|

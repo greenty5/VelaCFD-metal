@@ -375,7 +375,9 @@ VELA_LAUNCH_INLINE void launchFor(label n, const F& f) {
     VELA_CUDA_CHECK(cudaGetLastError());
 #else
     const ::vela::OmpCaseFrame velaOmpFrame_;  // the case's settings (vela ensemble)
-#pragma omp parallel for schedule(static) firstprivate(velaOmpFrame_)
+    // Guided: Apple Silicon has cores of two speeds, and equal shares would wait for the slower ones.
+    // The order of the calls does not matter here; the sums below keep static shares to stay repeatable.
+#pragma omp parallel for schedule(guided, 1024) firstprivate(velaOmpFrame_)
     for (label i = 0; i < n; ++i) f(i);
 #endif
 }
