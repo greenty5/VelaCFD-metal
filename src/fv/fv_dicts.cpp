@@ -182,6 +182,7 @@ linalg::SolverControls solverControls(const io::Dictionary& d) {
         g.readIfPresent("maxLevels", c.maxLevels);
         g.readIfPresent("agglomerator", c.agglomerator);
         g.readIfPresent("faceAreaWeights", c.faceAreaWeights);
+        g.readIfPresent("agglomerationOrder", c.agglomerationOrder);
         g.readIfPresent("mixedPrecision", c.mixedPrecision);
         g.readIfPresent("nVcycles", c.nVcycles);
         g.readIfPresent("metalCoarseScale", c.metalCoarseScale);
@@ -197,6 +198,10 @@ linalg::SolverControls solverControls(const io::Dictionary& d) {
         for (const char* k : {"tolerance", "relTol", "maxIter", "minIter"}) pd->findEntry(k);
     if (c.faceAreaWeights != "directional" && c.faceAreaWeights != "magnitude") {
         throw std::runtime_error(d.path() + ": faceAreaWeights " + c.faceAreaWeights + " (directional or magnitude)");
+    }
+    if (c.agglomerationOrder != "cellNumber" && c.agglomerationOrder != "scattered") {
+        throw std::runtime_error(d.path() + ": agglomerationOrder " + c.agglomerationOrder +
+                                 " (cellNumber or scattered)");
     }
     if (!(c.metalCoarseScale > 0 && c.metalCoarseScale <= 2))
         throw std::runtime_error(d.path() + ": metalCoarseScale must be in (0,2]");

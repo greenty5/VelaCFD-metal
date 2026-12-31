@@ -100,6 +100,18 @@ DILU if the diagonal needs many times more iterations, as with large time steps.
 the GAMG preconditioner. In single runs during development, values from 1.35 to 1.65 gave times within about 7% of each
 other on the meshes below. The sweep and smoother entries of GAMG do not apply to the Metal cycle.
 
+On tetrahedral meshes, first renumber the cells of a copy of the case with `vela renumberMesh -overwrite`, which rewrites
+the mesh and the initial fields. Then add these entries to `p`:
+
+```
+agglomerationOrder  scattered;   // default cellNumber
+metalCoarseScale    1.9;
+```
+
+On 1.1 million renumbered tetrahedra (LES, 20 PIMPLE steps with 2 correctors and 2 non-orthogonal correctors), they halved
+the pressure iterations, from 1984 to 986, and cut the time of the steps from 7.9 s to 5.8 s. On hexahedral and
+snappyHexMesh meshes keep the defaults: these entries made them slower.
+
 While the pressure matrix stays the same, as between the correctors of a PIMPLE step, the solver keeps the multigrid
 levels on the GPU. This does not change the results.
 

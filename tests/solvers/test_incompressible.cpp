@@ -304,6 +304,7 @@ int main([[maybe_unused]] int argc, [[maybe_unused]] char** argv) {
         testCavity("diagonal", "MetalPCG", 20, 1, {}, "MetalPCG; preconditioner diagonal", true);
         testCavity("diagonal; minIter 1", "MetalPCG", 20, 1, {}, dilu, true);
         testCavity("GAMG; metalCoarseScale 3", "MetalPCG", 20, 1, {}, dilu, true);
+        testCavity("GAMG; agglomerationOrder random", "MetalPCG", 20, 1, {}, dilu, true);
         testCavity("GAMG", "MetalPCG", 20, 1, {}, "MetalSmoothSolver; smoother GaussSeidel; nSweeps 2", true);
     }
 #else

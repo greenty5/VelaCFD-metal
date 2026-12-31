@@ -222,6 +222,29 @@ void testGamgHierarchy() {
     // One pairing pass per level: about 2x coarsening.
     for (label l = 1; l < amg.nLevels(); ++l) CHECK(amg.nCells(l) * 3 < amg.nCells(l - 1) * 2);
     CHECK(amg.nCells(amg.nLevels() - 1) <= 1024);
+    // agglomerationOrder scattered: other aggregates on the same mesh, about
+    // the same coarsening, coarse cells numbered by their first fine cell.
+    c.agglomerationOrder = "scattered";
+    GAMGHierarchy scattered(c);
+    scattered.update(p->A);
+    bool differs = false;
+    for (label l = 1; l < scattered.nLevels(); ++l) {
+        CHECK(scattered.nCells(l) * 3 < scattered.nCells(l - 1) * 2);
+        const auto agg = scattered.cycleView(l).aggregate;
+        label next = 0;
+        for (label i = 0; i < agg.size(); ++i) {
+            CHECK(agg[i] <= next);
+            next = std::max(next, agg[i] + 1);
+            differs = differs || (l == 1 && agg[i] != amg.cycleView(1).aggregate[i]);
+        }
+        CHECK(next == scattered.nCells(l));
+    }
+    CHECK(differs);
+    c.solver = "GAMG";
+    c.tolerance = test::tol(1e-10, 1e-5);
+    SolverPerformance perf;
+    CHECK(solveAndCheck(*p, c, true, perf) < test::tol(1e-6, 1e-2));
+    CHECK(perf.converged);
     std::printf("GAMG levels:");
     for (label l = 0; l < amg.nLevels(); ++l) std::printf(" %d", amg.nCells(l));
     std::printf("\n");

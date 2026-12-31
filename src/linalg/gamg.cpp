@@ -6,10 +6,12 @@
 #include <atomic>
 #include <chrono>
 #include <cmath>
+#include <cstdint>
 #include <cstdlib>
 #include <functional>
 #include <map>
 #include <memory>
+#include <numeric>
 #include <stdexcept>
 #include <string>
 #include <tuple>
@@ -64,8 +66,10 @@ constexpr bool mixedAvailable = !std::is_same_v<scalar, float>;
 // neighbours are taken it joins the strongest neighbour's aggregate. Cells
 // are visited in reverse order when !forward (OpenFOAM alternates the
 // direction from level to level, which gives better-shaped aggregates).
+// scattered: visited in golden-ratio strides instead, and the aggregates
+// numbered by their first cell, which keeps the locality of the numbering.
 std::vector<label> pairMatch(label nCells, const std::vector<label>& lower, const std::vector<label>& upper,
-                             const std::vector<scalar>& weight, label& nCoarse, bool forward,
+                             const std::vector<scalar>& weight, label& nCoarse, bool forward, bool scattered,
                              const std::vector<label>* order = nullptr) {
     std::vector<label> rowOff(nCells + 1, 0);
     for (std::size_t f = 0; f < lower.size(); ++f) {
@@ -84,8 +88,10 @@ std::vector<label> pairMatch(label nCells, const std::vector<label>& lower, cons
 
     std::vector<label> agg(nCells, -1);
     nCoarse = 0;
+    std::int64_t stride = static_cast<std::int64_t>(0.6180339887 * nCells) + 1;
+    while (scattered && std::gcd(stride, std::int64_t(nCells)) != 1) ++stride;
     for (label cc = 0; cc < nCells; ++cc) {
-        const label c0 = forward ? cc : nCells - 1 - cc;
+        const label c0 = scattered ? static_cast<label>(cc * stride % nCells) : forward ? cc : nCells - 1 - cc;
         const label c = order ? (*order)[c0] : c0;
         if (agg[c] >= 0) continue;
         label bestFree = -1, bestAny = -1;
@@ -112,7 +118,14 @@ std::vector<label> pairMatch(label nCells, const std::vector<label>& lower, cons
             agg[c] = nCoarse++;
         }
     }
-    if (!forward) {
+    if (scattered) {
+        std::vector<label> number(nCoarse, -1);
+        label next = 0;
+        for (label& a : agg) {
+            if (number[a] < 0) number[a] = next++;
+            a = number[a];
+        }
+    } else if (!forward) {
         for (label& a : agg) a = nCoarse - 1 - a;
     }
     return agg;
@@ -1488,9 +1501,10 @@ struct AgglomerationKey {
     label target, maxLevels;
     bool magnitude;
     bool localOrder;
+    bool scattered;
     bool operator<(const AgglomerationKey& o) const {
-        return std::tie(addr, id, target, maxLevels, magnitude, localOrder) <
-               std::tie(o.addr, o.id, o.target, o.maxLevels, o.magnitude, o.localOrder);
+        return std::tie(addr, id, target, maxLevels, magnitude, localOrder, scattered) <
+               std::tie(o.addr, o.id, o.target, o.maxLevels, o.magnitude, o.localOrder, o.scattered);
     }
 };
 }  // namespace
@@ -1542,8 +1556,9 @@ void GAMGHierarchy::agglomerate(const LduMatrix& A) {
     // face has one.
     const bool ifcAreaWeights = areaWeights && areas.size() == static_cast<std::size_t>(fineAddr_->nCoeffs());
     const bool shareable = !dist::active() && areaWeights && (!fineAddr_->hasInterfaces() || ifcAreaWeights);
-    const AgglomerationKey key{fineAddr_,           fineId_,    target,
-                               controls_.maxLevels, magWeights, !dist::active() && useLocalOrder(*fineAddr_)};
+    const bool scattered = controls_.agglomerationOrder == "scattered";
+    const AgglomerationKey key{fineAddr_,  fineId_, target, controls_.maxLevels,
+                               magWeights, !dist::active() && useLocalOrder(*fineAddr_), scattered};
     if (shareable) {
         if (auto shared = agglomerationCache().find(key)) {
             sharedLevels_ = shared;
@@ -1649,7 +1664,7 @@ void GAMGHierarchy::agglomerate(const LduMatrix& A) {
         const std::vector<label>* order = levels_.size() == 1 && !dist::active() && useLocalOrder(*fineAddr_)
                                               ? &fineAddr_->cuthillMcKeeOrder()
                                               : nullptr;
-        if (want) agg = pairMatch(nFine, lower, upper, weight, nCoarse, forward, order);
+        if (want) agg = pairMatch(nFine, lower, upper, weight, nCoarse, forward, scattered, order);
         forward = !forward;
         const bool coarsens = want && !(nCoarse >= nFine * 0.9 || nCoarse < 1);  // else stagnation
         if (!dist::active() && !coarsens) break;
@@ -2697,8 +2712,9 @@ GAMGSolver::~GAMGSolver() = default;
 namespace {
 // Every setting a hierarchy reads (GAMGHierarchy uses no tolerance).
 std::string hierarchyKey(const SolverControls& k) {
-    return k.smoother + '|' + k.agglomerator + '|' + k.faceAreaWeights + '|' + std::to_string(k.nCellsInCoarsestLevel) +
-           '|' + std::to_string(k.nPreSweeps) + '|' + std::to_string(k.nPostSweeps) + '|' +
+    return k.smoother + '|' + k.agglomerator + '|' + k.faceAreaWeights + '|' + k.agglomerationOrder + '|' +
+           std::to_string(k.nCellsInCoarsestLevel) + '|' + std::to_string(k.nPreSweeps) + '|' +
+           std::to_string(k.nPostSweeps) + '|' +
            std::to_string(k.nFinestSweeps) + '|' + std::to_string(k.preSweepsLevelMultiplier) + '|' +
            std::to_string(k.maxPreSweeps) + '|' + std::to_string(k.postSweepsLevelMultiplier) + '|' +
            std::to_string(k.maxPostSweeps) + '|' + std::to_string(k.scaleCorrection) +

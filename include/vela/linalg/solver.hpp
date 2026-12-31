@@ -59,6 +59,10 @@ struct SolverControls {
     // VelaCFD extension: faceAreaPair face weights, "directional"
     // (OpenFOAM's |Sf/sqrt|Sf| * (1, 1.01, 1.02)|) or "magnitude" (|Sf|).
     std::string faceAreaWeights = "directional";
+    // VelaCFD extension: the order in which cells choose their partners,
+    // "cellNumber" (as OpenFOAM) or "scattered" (better aggregates on
+    // tetrahedra numbered front by front, worse ones on hexahedra).
+    std::string agglomerationOrder = "cellNumber";
     // VelaCFD extension: run GAMG V-cycles in single precision (the outer
     // iteration, residuals and convergence test stay in double).
     bool mixedPrecision = false;
