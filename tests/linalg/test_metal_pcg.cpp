@@ -282,6 +282,32 @@ void checkSameMatrix() {
     }
 }
 
+// Uneven aggregates restrict in two dispatches, even ones in one. Either way
+// the cycle has to stay a good preconditioner.
+void checkSplitRestriction() {
+    Model m(17, 0);
+    const int n = m.mesh.nCells;
+    std::vector<double> exact(n);
+    for (int i = 0; i < n; ++i) exact[i] = std::sin(0.17 * i);
+    for (int cycles : {1, 2}) {
+        for (bool scattered : {false, true}) {
+            auto c = controls("MetalPCG", "GAMG");
+            c.nVcycles = cycles;
+            c.agglomerationOrder = scattered ? "scattered" : "cellNumber";
+            Array<scalar> b(m.host.mul(exact)), x(std::vector<double>(n, 0));
+            MetalStats stats;
+            metalStats = &stats;
+            CHECK(makeSolver(c)->solve(m.A, x.span(), b.cspan()).converged);
+            metalStats = nullptr;
+            std::printf("cycles=%d scattered=%d split levels=%d iterations=%d\n", cycles, scattered, stats.splitLevels,
+                        stats.iterations);
+            CHECK((stats.splitLevels > 0) == scattered);
+            CHECK(stats.iterations <= 20);
+            CHECK(test::maxAbsDiff(exact, x.toHost()) <= 1e-7);
+        }
+    }
+}
+
 void checkRefused(SolverControls c, double convection = 0) {
     Model m(8, convection);
     const int n = m.mesh.nCells;
@@ -318,6 +344,7 @@ int main() {
     std::printf("iterations with reused buffers=%d, fresh=%d\n", reused, fresh);
     CHECK(reused == fresh);
     checkSameMatrix();
+    checkSplitRestriction();
     checkRefused(controls("MetalPCG", "FDIC"));
     checkRefused(controls("MetalPBiCGStab", "DIC"));
     checkRefused(controls("MetalPCG", "diagonal"), 0.15);  // asymmetric

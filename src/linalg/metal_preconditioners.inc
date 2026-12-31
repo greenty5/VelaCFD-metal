@@ -130,6 +130,17 @@ kernel void multigrid(device const State& state [[buffer(6)]],
         x[i] = sum;
         break;
     }
+    case 7:
+        // The residual, into the iterate that the next step overwrites.
+        next[i] = subtract(b[i]-diag[i]*x[i], i, current);
+        break;
+    case 8: {
+        // Sum the residuals of stage 7 into the coarse right-hand side.
+        float sum = 0;
+        for (int k = map[i]; k < map[i+1]; ++k) sum += x[fineCells[k]];
+        other[i] = sum;
+        break;
+    }
     }
 }
 )msl"

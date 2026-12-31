@@ -24,7 +24,8 @@ class MetalCycle {
         Buffer offsets, cols, values, diag;  // the matrix, or its dense inverse in values
         Buffer aggregate, starts, cells;     // transfer from the next finer level
         Buffer b, x, y;
-        float bound = 2;  // Gershgorin bound of the Jacobi-scaled matrix
+        float bound = 2;     // Gershgorin bound of the Jacobi-scaled matrix
+        bool split = false;  // restriction to this level in two dispatches
     };
     std::vector<Level> levels_;
     id<MTLDevice> device_;
@@ -66,6 +67,29 @@ class MetalCycle {
         if (regular_ < n / 2) regular_ = 0;
     }
 
+    // Whether to compute the fine residual in a dispatch of its own before
+    // summing it. In one dispatch, all lanes of a SIMD group wait for the
+    // coarse cell with the most fine entries: up to 1.7 times the mean work on
+    // tetrahedra, 1.0 on structured hexahedra. On small levels a dispatch
+    // costs more than the wait.
+    static bool uneven(const Level& level, int nFine, const int* starts, const int* cells, const label* fineOffsets) {
+        constexpr int width = 32;
+        if (nFine < 4096) return false;
+        double work = 0, held = 0;
+        for (int first = 0; first < level.n; first += width) {
+            int most = 0;
+            for (int c = first; c < std::min(first + width, level.n); ++c) {
+                int entries = 0;
+                for (int k = starts[c]; k < starts[c + 1]; ++k)
+                    entries += fineOffsets[cells[k] + 1] - fineOffsets[cells[k]];
+                work += entries;
+                most = std::max(most, entries);
+            }
+            held += double(width) * most;
+        }
+        return held > 1.2 * work;
+    }
+
     // Compose the pairings from hierarchy level `from` to level `to`.
     void setTransfer(Level& level, int nFine, const GAMGHierarchy& hierarchy, int from, int to) {
         const int n = level.n;
@@ -82,6 +106,7 @@ class MetalCycle {
         for (int c = 0; c < n; ++c) starts[c + 1] += starts[c];
         std::vector<int> fill(starts, starts + n);
         for (int c = 0; c < nFine; ++c) cells[fill[map[c]]++] = c;
+        level.split = uneven(level, nFine, starts, cells, hierarchy.cycleView(from).matrix.view().addr.rowOffsets);
     }
 
     void setMatrix(Level& level, const LduMatrix& A, double sign, bool sameMaps) {
@@ -114,6 +139,9 @@ class MetalCycle {
 public:
     int regularRows() const { return regular_; }
     int levels() const { return int(levels_.size()); }
+    int splitLevels() const {
+        return int(std::count_if(levels_.begin(), levels_.end(), [](const Level& level) { return level.split; }));
+    }
 
     // Keep every other level, about four fine cells per coarse one, and
     // compose the pairings. The Galerkin matrices stay those of the maps.
@@ -169,7 +197,7 @@ public:
     // Returns the number of dispatches.
     int encode(id<MTLComputeCommandEncoder> encoder, Buffer rhs, Buffer result, int cycles) const {
         // Stage numbers match multigrid in metal_preconditioners.inc.
-        enum Stage { FromZero, First, Second, FirstUp, SecondUp, Restrict, Direct };
+        enum Stage { FromZero, First, Second, FirstUp, SecondUp, Restrict, Direct, Residual, Sum };
         constexpr float beta1 = 1.02387288f, beta2 = 1.26408905f;
         const int last = int(levels_.size()) - 1;
         int launches = 0;
@@ -222,7 +250,15 @@ public:
                 bind(28, coarse.starts);
                 bind(29, coarse.cells);
                 bind(30, coarse.b);
-                launch(coarse.n, Restrict);
+                if (coarse.split) {
+                    // The older iterate is free until the upward sweep.
+                    bind(17, x[i].other);
+                    launch(levels_[i].n, Residual);
+                    bind(22, x[i].other);
+                    launch(coarse.n, Sum);
+                } else {
+                    launch(coarse.n, Restrict);
+                }
             }
             bind(21, last ? levels_[last].b : rhs);
             bind(22, last ? x[last].now : result);

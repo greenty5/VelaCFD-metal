@@ -16,6 +16,7 @@ struct MetalStats {
     int dispatches = 0;
     int levels = 0;  // of the GPU cycle
     int regularRows = 0;
+    int splitLevels = 0;  // levels whose restriction takes two dispatches
     int reusedMatrices = 0;  // systems whose matrix and GAMG levels were still on the GPU
     int preconditionerDispatches = 0;
     double encodeSeconds = 0;

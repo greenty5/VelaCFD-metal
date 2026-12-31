@@ -727,6 +727,7 @@ SolverPerformance MetalLinearSolver::solve(const LduMatrix& A, Span<scalar> x, S
         if (method.gamg()) {
             stats.levels = gpu.cycle.levels();
             stats.regularRows = gpu.cycle.regularRows();
+            stats.splitLevels = gpu.cycle.splitLevels();
             constant = gpu.cycleMatrix.constant.get();
         }
 
