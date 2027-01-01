@@ -6,8 +6,9 @@
 > short laminar cases at ordinary tolerances took 26-59% less time than **VelaCFD's own** CPU backend in its fastest
 > measured setting, and a 2D cavity solved to 1e-9 about 80% less. Against OpenFOAM v2606 on 12 MPI ranks in Docker the
 > results are mixed: of seven cases, OpenFOAM was 1.1-1.4x faster in three, Metal was 1.2x, 1.7x and 6.3x faster in
-> three closed cavities, and one was about equal. See **[docs/metal.md](docs/metal.md)** for building, limitations and
-> measurements.
+> three closed cavities, and one was about equal (28 December 2026). In a later version, LES on 1.1 million tetrahedra
+> ran 1.2x faster than OpenFOAM on 14 ranks, with matching fields. See **[docs/metal.md](docs/metal.md)** for building,
+> limitations and measurements.
 >
 > **Noncommercial use only**, under the original [PolyForm Noncommercial License 1.0.0](LICENSE.md). Report problems
 > with the Metal solvers here, not to the original project. Apart from one build option and a removed CI badge, the
