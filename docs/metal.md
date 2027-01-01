@@ -28,7 +28,8 @@ One correction runs at most 5000 iterations before the residual is recomputed in
 restarts every 48.
 
 Turbulent flow has been tried in two short runs (k-epsilon, and LES with WALE on hexahedra) and in one of 4000 steps
-(WALE on tetrahedra, stable). None of them has been compared with OpenFOAM. Moving meshes have not been tried.
+(WALE on tetrahedra, stable). Over 200 steps of the last one, the fields agreed with OpenFOAM's (see
+[Performance](#performance)); the other two were not compared. Moving meshes have not been tried.
 
 ## Building
 
@@ -188,9 +189,17 @@ the run on the large 2D cavity, but only for 20% to 39% on the six other meshes.
 discretisation, matrix assembly, multigrid setup and double-precision residuals, which more GPU speed cannot shorten.
 Expect no gain on small meshes: in an earlier version, a 4,096-cell cavity ran faster on the CPU.
 
-On the 1.1 million tetrahedra above, with a developed flow, 20 steps of 1 microsecond took 4.6 s with Metal and 10.0 s
-with the CPU solvers, both on 12 threads (1 January 2027, time of the steps, medians of three runs). OpenFOAM was not
-measured there.
+On the 1.1 million tetrahedra above, with a developed flow and steps of 3.5 microseconds, Metal was 1.2x faster than
+OpenFOAM over 100 steps (1 January 2027, time of the steps without start-up and output, medians of three runs):
+
+| Steps | VelaCFD CPU, 12 threads | OpenFOAM MPI, 12 ranks | OpenFOAM MPI, 14 ranks | Metal, 12 threads |
+|---:|---:|---:|---:|---:|
+| 20 | 8.3 | 5.3 | 4.9 | 4.5 |
+| 100 | - | 26.3 | 25.7 | 21.3 |
+
+The tolerances are those of the other PIMPLE cases, and OpenFOAM ran the fastest of five solver settings. After 200
+steps the fields differed from OpenFOAM's by 2.1e-7 (U), 6.5e-7 (p) and 1.3e-6 (the eddy viscosity `nut`) in relative L2
+norm.
 
 With every system solved to 1e-9, the final Metal fields agreed with OpenFOAM's to 1.3e-8 (U) and 8.7e-8 (p) in relative
 L2 norm on the 110k, 262k and 365k-cell cases.
