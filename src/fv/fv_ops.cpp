@@ -1285,22 +1285,14 @@ void subtractVolumeScaledKernel(const FvView v, const T* d, T* src) {
     parallel_for(v.m.nCells, VELA_LAMBDA(label c) { src[c] -= v.m.V[c] * d[c]; });
 }
 
+// The boundary coefficients of M, a Laplacian of its psi, and its explicit
+// part: the face flux correction and the source, which must be zero.
 template <class T>
-FvMatrix<T> laplacianImplicit(const Array<scalar>& gms, VolField<T>& psi, const LaplacianScheme& s,
-                              const GradScheme& gs, const Array<T>* extraFlux = nullptr) {
-    psi.updateGhosts();
+void laplacianExplicitPart(FvMatrix<T>& M, const Array<scalar>& gms, const LaplacianScheme& s, const GradScheme& gs,
+                           const Array<T>* extraFlux) {
+    VolField<T>& psi = M.psi();
     const FvContext& ctx = psi.context();
     const FvView v = ctx.view();
-    FvMatrix<T> M(psi);
-    const bool orth = s.snGrad.kind == SnGradScheme::Kind::orthogonal;
-    {
-        scalar* up = M.ldu().upper().data();
-        const scalar* pg = gms.data();
-        parallel_for(
-            v.m.nInternalFaces,
-            VELA_LAMBDA(label f) { up[f] = pg[f] * (orth ? v.m.deltaCoeffs[f] : v.m.nonOrthDeltaCoeffs[f]); });
-    }
-    M.ldu().negSumDiag();
 
     // Boundary: internalCoeffs = gms*GIC, boundaryCoeffs = -gms*GBC
     Array<T> gic, gbc;
@@ -1347,11 +1339,30 @@ FvMatrix<T> laplacianImplicit(const Array<scalar>& gms, VolField<T>& psi, const 
                 surfaceSumKernel(v, ffc.data(), 1, true, false, d.data());
                 ov->interpolate(d.data());
                 subtractVolumeScaledKernel(v, d.data(), M.source().data());
-                return M;
+                return;
             }
         }
         surfaceSumKernel(v, ffc.data(), -1, false, true, M.source().data());
     }
+}
+
+template <class T>
+FvMatrix<T> laplacianImplicit(const Array<scalar>& gms, VolField<T>& psi, const LaplacianScheme& s,
+                              const GradScheme& gs, const Array<T>* extraFlux = nullptr) {
+    psi.updateGhosts();
+    const FvContext& ctx = psi.context();
+    const FvView v = ctx.view();
+    FvMatrix<T> M(psi);
+    const bool orth = s.snGrad.kind == SnGradScheme::Kind::orthogonal;
+    {
+        scalar* up = M.ldu().upper().data();
+        const scalar* pg = gms.data();
+        parallel_for(
+            v.m.nInternalFaces,
+            VELA_LAMBDA(label f) { up[f] = pg[f] * (orth ? v.m.deltaCoeffs[f] : v.m.nonOrthDeltaCoeffs[f]); });
+    }
+    M.ldu().negSumDiag();
+    laplacianExplicitPart(M, gms, s, gs, extraFlux);
     return M;
 }
 
@@ -2292,6 +2303,22 @@ FvMatrix<T> laplacian(const volScalarField& gamma, VolField<T>& psi, const Lapla
     return laplacianImplicit(gammaMagSfVol(gamma), psi, s, gs);
 }
 
+Array<scalar> gammaMagSf(const volScalarField& gamma) { return gammaMagSfVol(gamma); }
+template <class T>
+FvMatrix<T> laplacian(const Array<scalar>& gammaMagSf, VolField<T>& psi, const LaplacianScheme& s,
+                      const GradScheme& gs) {
+    return laplacianImplicit(gammaMagSf, psi, s, gs);
+}
+template <class T>
+void updateLaplacian(FvMatrix<T>& M, const Array<scalar>& gammaMagSf, const LaplacianScheme& s, const GradScheme& gs) {
+    M.psi().updateGhosts();
+    M.psi().updateCoeffs();
+    T* source = M.source().data();
+    const T zero = FieldTraits<T>::uniform(0);
+    parallel_for(M.source().size(), VELA_LAMBDA(label c) { source[c] = zero; });
+    laplacianExplicitPart(M, gammaMagSf, s, gs, static_cast<const Array<T>*>(nullptr));
+}
+
 // Tensor diffusivity, as OpenFOAM's generic gaussLaplacianScheme: with
 // gammaf the linear interpolate of gamma, SfGamma = Sf & gammaf is split
 // into its normal part SfGammaSn = SfGamma & Sn (implicit, like a scalar
@@ -2818,6 +2845,10 @@ FvMatrix<T> ddt(VolField<T>& psi, scalar dt, const DdtScheme& s, scalar dt0) {
                                            const GradScheme&);                                                       \
     template FvMatrix<T> fvm::laplacian<T>(const volScalarField&, VolField<T>&, const LaplacianScheme&,              \
                                            const GradScheme&);                                                       \
+    template FvMatrix<T> fvm::laplacian<T>(const Array<scalar>&, VolField<T>&, const LaplacianScheme&,               \
+                                           const GradScheme&);                                                       \
+    template void fvm::updateLaplacian<T>(FvMatrix<T>&, const Array<scalar>&, const LaplacianScheme&,                \
+                                          const GradScheme&);                                                        \
     template FvMatrix<T> fvm::laplacian<T>(const VolField<SymmTensor>&, VolField<T>&, const LaplacianScheme&,        \
                                            const GradScheme&);                                                       \
     template FvMatrix<T> fvm::div<T>(const surfaceScalarField&, VolField<T>&, const DivScheme&, const GradScheme&);  \

@@ -22,6 +22,17 @@ FvMatrix<T> laplacian(const surfaceScalarField& gammaf, VolField<T>& psi, const 
 template <class T>
 FvMatrix<T> laplacian(const volScalarField& gamma, VolField<T>& psi, const LaplacianScheme& scheme = {},
                       const GradScheme& gradScheme = {});
+// For several solves with the same gamma: laplacian() from gamma_f*magSf, and
+// the update of that matrix once psi has changed. The update renews the
+// boundary coefficients, the source (dropping what was added to it) and the
+// face flux correction, and keeps the diagonal and off-diagonal coefficients.
+Array<scalar> gammaMagSf(const volScalarField& gamma);
+template <class T>
+FvMatrix<T> laplacian(const Array<scalar>& gammaMagSf, VolField<T>& psi, const LaplacianScheme& scheme,
+                      const GradScheme& gradScheme);
+template <class T>
+void updateLaplacian(FvMatrix<T>& M, const Array<scalar>& gammaMagSf, const LaplacianScheme& scheme,
+                     const GradScheme& gradScheme);
 // Anisotropic diffusivity (OpenFOAM gaussLaplacianScheme with a tensor
 // gamma): gamma linearly interpolated; the face normal part Sf & gamma_f & n
 // is implicit as for a scalar gamma, the tangential part

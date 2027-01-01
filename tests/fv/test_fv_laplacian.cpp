@@ -151,8 +151,50 @@ void testPureNeumannReference() {
     CHECK(std::abs(p.internalToHost()[0]) < 1e-2);
 }
 
+// updateLaplacian() after a solve gives the matrix that laplacian() builds
+// from the changed field, to the last bit.
+void testUpdatedMatrix() {
+    test::Case c(test::distortedBox(7, 6, 5, 0.12));
+    const auto wave = [](const Vec3& x) { return scalar(1 + x.x * x.x + 0.5 * std::sin(3 * x.y)); };
+    volScalarField gamma(*c.ctx, "gamma", test::cellValues<scalar>(c, wave), test::fixedValueSpecs<scalar>(c, wave));
+    const Array<scalar> gammaf = fvm::gammaMagSf(gamma), f(test::cellValues<scalar>(c, source));
+    for (const char* sch :
+         {"Gauss linear corrected", "Gauss linear uncorrected", "Gauss linear limited corrected 0.5"}) {
+        const LaplacianScheme s = parseLaplacianScheme(sch);
+        auto specs = test::fixedValueSpecs<scalar>(c, exact);
+        specs[0].type = "fixedGradient";
+        specs[0].gradient.assign(specs[0].value.size(), scalar(2));
+        volScalarField phi(*c.ctx, "phi", test::cellValues<scalar>(c, source), specs);
+        const auto equal = [](const auto& a, const auto& b) {
+            std::vector<scalar> x(static_cast<std::size_t>(a.size())), y(static_cast<std::size_t>(b.size()));
+            mem::copyBackendToHost(x.data(), a.data(), x.size() * sizeof(scalar));
+            mem::copyBackendToHost(y.data(), b.data(), y.size() * sizeof(scalar));
+            return !x.empty() && x == y;
+        };
+        auto eqn = fvm::laplacian(gammaf, phi, s, {});
+        eqn.addSource(f);
+        const auto before = eqn.source().toHost(), bcBefore = eqn.boundaryCoeffs().toHost();
+        CHECK(eqn.solve(tightPCG()).at(0).converged);
+        dynamic_cast<MixedPatchField<scalar>&>(phi.patchField(0))
+            .refGrad()
+            .assign(std::vector<scalar>(specs[0].value.size(), scalar(7)));
+        phi.correctBoundaryConditions();
+        fvm::updateLaplacian(eqn, gammaf, s, {});
+        const auto fresh = fvm::laplacian(gamma, phi, s, {});
+        const auto& kept = std::as_const(eqn);
+        CHECK(equal(kept.ldu().diag(), fresh.ldu().diag()));
+        CHECK(equal(kept.ldu().upper(), fresh.ldu().upper()));
+        CHECK(equal(kept.internalCoeffs(), fresh.internalCoeffs()));
+        CHECK(equal(kept.boundaryCoeffs(), fresh.boundaryCoeffs()));
+        CHECK(kept.source().toHost() == fresh.source().toHost());
+        CHECK(equal(kept.flux().values(), fresh.flux().values()));
+        CHECK(kept.source().toHost() != before && kept.boundaryCoeffs().toHost() != bcBefore);
+    }
+}
+
 void run() {
     testOperatorConsistency();
+    testUpdatedMatrix();
     testNeumannAndConservation();
     testPureNeumannReference();
     if (test::tol(1, 0) == 1) testConvergence();  // double precision only

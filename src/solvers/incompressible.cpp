@@ -2230,18 +2230,38 @@ void IncompressibleSolver::correctPressure(fv::fvVectorMatrix& UEqn, const Press
     // after the loop. Only this SIMPLE pressure loop keeps it.
     fv::FieldRegistry& reg = ctx_->registry();
     if (!o.transient) reg.setFirstIterationTracked(true);
+    // The correctors change p only: they keep the matrix and renew its
+    // explicit part. Overset solves change the matrix.
+    const bool keepMatrix = !o.trTU && !ctx.overset();
+    const Array<scalar> rAtUf = o.trTU ? Array<scalar>() : fv::fvm::gammaMagSf(*rAtU);
+    std::unique_ptr<fv::fvScalarMatrix> kept;
+    Array<scalar> refDiag(1);
     for (label nonOrth = 0; nonOrth <= o.nNonOrthCorr; ++nonOrth) {
         const bool finalNonOrth = nonOrth == o.nNonOrthCorr;
         if (!o.transient) reg.setFirstIteration(nonOrth == 0);
-        fv::fvScalarMatrix pEqn = (o.trTU ? fv::fvm::laplacian(*o.trTU, p, lapS, gradP)
-                                          : fv::fvm::laplacian(*rAtU, p, lapS, gradP)) == divPhiHbyA.internal();
+        if (!nonOrth || !keepMatrix) {
+            kept = std::make_unique<fv::fvScalarMatrix>(o.trTU ? fv::fvm::laplacian(*o.trTU, p, lapS, gradP)
+                                                               : fv::fvm::laplacian(rAtUf, p, lapS, gradP));
+        } else {
+            fv::fvm::updateLaplacian(*kept, rAtUf, lapS, gradP);
+        }
+        fv::fvScalarMatrix& pEqn = *kept;
+        pEqn.addSource(divPhiHbyA.internal());
         if (volSrc.size()) {
             // OpenFOAM 13: == div(phiHbyA) - fvModels.sourceProxy(p).
             scalar* S = pEqn.source().data();
             const scalar* vs = volSrc.data();
             parallel_for(nc, VELA_LAMBDA(label c) { S[c] -= vs[c]; });
         }
-        if (p.needReference() && pRefCell_ >= 0) pEqn.setReference(pRefCell_, pRefValue_);
+        if (p.needReference() && pRefCell_ >= 0) {
+            // setReference() changes the diagonal of the reference cell.
+            const Span<scalar> diag(pEqn.ldu().diag().data() + pRefCell_, 1);
+            if (!nonOrth)
+                linalg::copy(refDiag.span(), diag);
+            else if (keepMatrix)
+                linalg::copy(diag, refDiag.cspan());
+            pEqn.setReference(pRefCell_, pRefValue_);
+        }
         // pimpleControl::finalInnerIter (v1912): the last corrector of EVERY outer iteration.
         const bool finalInner = o.transient && o.finalCorrector && finalNonOrth;
         profileMark("pressure assembly");
