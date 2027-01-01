@@ -70,7 +70,8 @@ def step(case, factor):
            dict(inlet='type zeroGradient;', outlet='type fixedValue; value uniform 0;',
                 upperWall='type zeroGradient;', lowerWall='type zeroGradient;'), dict(frontAndBack='type empty;'))
     return ('cp $FOAM_TUTORIALS/incompressible/simpleFoam/pitzDaily/system/blockMeshDict system/; '
-            f"perl -pi -e 's/^(\\s*)\\((\\d+) (\\d+) 1\\)\\s*$/sprintf(\"%s(%d %d 1)\\n\",$1,$2*{factor},$3*{factor})/e' "
+            "perl -pi -e 's/^(\\s*)\\((\\d+) (\\d+) 1\\)\\s*$/"
+            f"sprintf(\"%s(%d %d 1)\\n\",$1,$2*{factor},$3*{factor})/e' "
             'system/blockMeshDict; blockMesh')
 
 
@@ -112,7 +113,8 @@ castellatedMeshControls { maxLocalCells 5000000; maxGlobalCells 9000000; minRefi
 snapControls { nSmoothPatch 3; tolerance 2; nSolveIter 30; nRelaxIter 5; nFeatureSnapIter 10; }
 addLayersControls { relativeSizes true; layers {} expansionRatio 1; finalLayerThickness 0.3; minThickness 0.1; nGrow 0;
  featureAngle 60; nRelaxIter 3; nSmoothSurfaceNormals 1; nSmoothNormals 3; nSmoothThickness 10;
- maxFaceThicknessRatio 0.5; maxThicknessToMedialRatio 0.3; minMedialAxisAngle 90; nBufferCellsNoExtrude 0; nLayerIter 50; }
+ maxFaceThicknessRatio 0.5; maxThicknessToMedialRatio 0.3; minMedialAxisAngle 90; nBufferCellsNoExtrude 0;
+ nLayerIter 50; }
 meshQualityControls { maxNonOrtho 65; maxBoundarySkewness 20; maxInternalSkewness 4; maxConcave 80; minVol 1e-13;
  minTetQuality 1e-15; minArea -1; minTwist 0.02; minDeterminant 0.001; minFaceWeight 0.05; minVolRatio 0.01;
  minTriangleTwist -1; nSmoothScale 4; errorReduction 0.75; }
@@ -152,7 +154,8 @@ def solution(case, kind, options):
     tight = os.environ.get('SUITE_TIGHT') == '1'
     p = 'tolerance 1e-9; relTol 0;' if tight else 'tolerance 1e-8; relTol 0.01;'
     u = 'tolerance 1e-9; relTol 0;' if tight else 'tolerance 1e-8; relTol 0.1;'
-    entry = {'preconditioner': 'GAMG', 'nVcycles': '1', **{k: v for k, v in options.items() if not k.isupper() and k[:2] != 'U.'}}
+    entry = {'preconditioner': 'GAMG', 'nVcycles': '1',
+             **{k: v for k, v in options.items() if not k.isupper() and k[:2] != 'U.'}}
     if entry['preconditioner'] != 'GAMG':
         entry = dict(preconditioner=entry['preconditioner'])
     keys = ' '.join(f'{k} {v};' for k, v in entry.items())
@@ -178,11 +181,15 @@ def latest(case):
     return max((d for d in case.iterdir() if re.fullmatch(r'[\d.e-]+', d.name)), key=lambda d: float(d.name))
 
 
-def difference(reference, case, name):
-    a, b = values(reference/name), values(latest(case)/name)
-    # Only the closed cavity leaves the pressure level free.
-    x, y = (a[0], b[0]) if name == 'p' and 'pRefCell' in (case/'system/algorithm').read_text() else (0., 0.)
+def relative_l2(reference, fields, name, closed):
+    """Relative L2 difference between two time directories. Closed domains leave the pressure level free."""
+    a, b = values(reference/name), values(fields/name)
+    x, y = (a[0], b[0]) if name == 'p' and closed else (0., 0.)
     return (sum(((u-x)-(v-y))**2 for u, v in zip(a, b))/sum((u-x)**2 for u in a))**0.5
+
+
+def difference(reference, case, name):
+    return relative_l2(reference, latest(case), name, 'pRefCell' in (case/'system/algorithm').read_text())
 
 
 def solve(source, case, mode):

@@ -1557,8 +1557,9 @@ void GAMGHierarchy::agglomerate(const LduMatrix& A) {
     const bool ifcAreaWeights = areaWeights && areas.size() == static_cast<std::size_t>(fineAddr_->nCoeffs());
     const bool shareable = !dist::active() && areaWeights && (!fineAddr_->hasInterfaces() || ifcAreaWeights);
     const bool scattered = controls_.agglomerationOrder == "scattered";
-    const AgglomerationKey key{fineAddr_,  fineId_, target, controls_.maxLevels,
-                               magWeights, !dist::active() && useLocalOrder(*fineAddr_), scattered};
+    const AgglomerationKey key{
+        fineAddr_, fineId_, target, controls_.maxLevels, magWeights, !dist::active() && useLocalOrder(*fineAddr_),
+        scattered};
     if (shareable) {
         if (auto shared = agglomerationCache().find(key)) {
             sharedLevels_ = shared;
@@ -2714,11 +2715,11 @@ namespace {
 std::string hierarchyKey(const SolverControls& k) {
     return k.smoother + '|' + k.agglomerator + '|' + k.faceAreaWeights + '|' + k.agglomerationOrder + '|' +
            std::to_string(k.nCellsInCoarsestLevel) + '|' + std::to_string(k.nPreSweeps) + '|' +
-           std::to_string(k.nPostSweeps) + '|' +
-           std::to_string(k.nFinestSweeps) + '|' + std::to_string(k.preSweepsLevelMultiplier) + '|' +
-           std::to_string(k.maxPreSweeps) + '|' + std::to_string(k.postSweepsLevelMultiplier) + '|' +
-           std::to_string(k.maxPostSweeps) + '|' + std::to_string(k.scaleCorrection) +
-           std::to_string(k.directSolveCoarsest) + std::to_string(k.mixedPrecision) + '|' + std::to_string(k.maxLevels);
+           std::to_string(k.nPostSweeps) + '|' + std::to_string(k.nFinestSweeps) + '|' +
+           std::to_string(k.preSweepsLevelMultiplier) + '|' + std::to_string(k.maxPreSweeps) + '|' +
+           std::to_string(k.postSweepsLevelMultiplier) + '|' + std::to_string(k.maxPostSweeps) + '|' +
+           std::to_string(k.scaleCorrection) + std::to_string(k.directSolveCoarsest) +
+           std::to_string(k.mixedPrecision) + '|' + std::to_string(k.maxLevels);
 }
 struct SharedHierarchy {
     std::string key;

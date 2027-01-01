@@ -16,33 +16,41 @@
 
 namespace vela::linalg {
 
+// A shared buffer of at least count elements of T, kept if it is large enough.
+template <class T>
+T* reserveBuffer(id<MTLDevice> device, id<MTLBuffer> __strong& buffer, int count) {
+    const size_t bytes = sizeof(T) * std::max(count, 1);
+    if (buffer.length < bytes) buffer = [device newBufferWithLength:bytes options:MTLResourceStorageModeShared];
+    if (!buffer) throw std::runtime_error("Metal allocation failed");
+    return static_cast<T*>(buffer.contents);
+}
+
 // The GPU stores columns as 16-bit distances from their rows where all fit.
 constexpr int farthestColumn = 32767;
 
+// Fills the buffer with the columns of n rows. Returns whether they are stored as distances.
 template <class Addressing>
-bool columnsAreNear(const Addressing& a, int n) {
-    return parallel_max<label>(
-               n,
-               [=](label row) {
-                   label far = 0;
-                   for (label j = a.rowOffsets[row]; j < a.rowOffsets[row + 1]; ++j)
-                       far = std::max(far, std::abs(a.rowCols[j] - row));
-                   return far;
-               },
-               0) <= farthestColumn;
-}
-
-template <class Addressing>
-void copyColumns(const Addressing& a, int n, bool near, void* out) {
-    if (!near) {
-        int* cols = static_cast<int*>(out);
-        parallel_for(a.rowOffsets[n], [=](label j) { cols[j] = a.rowCols[j]; });
-        return;
+bool storeColumns(id<MTLDevice> device, const Addressing& a, int n, id<MTLBuffer> __strong& buffer) {
+    const int entries = a.rowOffsets[n];
+    const label farthest = parallel_max<label>(
+        n,
+        [=](label row) {
+            label far = 0;
+            for (label j = a.rowOffsets[row]; j < a.rowOffsets[row + 1]; ++j)
+                far = std::max(far, std::abs(a.rowCols[j] - row));
+            return far;
+        },
+        0);
+    if (farthest > farthestColumn) {
+        int* cols = reserveBuffer<int>(device, buffer, entries);
+        parallel_for(entries, [=](label j) { cols[j] = a.rowCols[j]; });
+        return false;
     }
-    short* cols = static_cast<short*>(out);
+    short* cols = reserveBuffer<short>(device, buffer, entries);
     parallel_for(n, [=](label row) {
         for (label j = a.rowOffsets[row]; j < a.rowOffsets[row + 1]; ++j) cols[j] = short(a.rowCols[j] - row);
     });
+    return true;
 }
 
 // Symmetric V-cycle on the GPU, using the CPU hierarchy's aggregation and
@@ -72,10 +80,7 @@ class MetalCycle {
 
     template <class T>
     T* allocate(Buffer __strong& buf, int count) {
-        const size_t bytes = sizeof(T) * std::max(count, 1);
-        if (buf.length < bytes) buf = [device_ newBufferWithLength:bytes options:MTLResourceStorageModeShared];
-        if (!buf) throw std::runtime_error("Metal GAMG allocation failed");
-        return static_cast<T*>(buf.contents);
+        return reserveBuffer<T>(device_, buf, count);
     }
 
     // Reuse the common four-neighbour pattern only after verifying each
@@ -147,10 +152,7 @@ class MetalCycle {
         const int entries = m.addr.rowOffsets[n];
         if (!sameMaps) {
             std::copy_n(m.addr.rowOffsets, n + 1, allocate<int>(level.offsets, n + 1));
-            level.near = columnsAreNear(m.addr, n);
-            void* cols = level.near ? static_cast<void*>(allocate<short>(level.cols, entries))
-                                    : allocate<int>(level.cols, entries);
-            copyColumns(m.addr, n, level.near, cols);
+            level.near = storeColumns(device_, m.addr, n, level.cols);
         }
         float* a = allocate<float>(level.values, entries);
         float* d = allocate<float>(level.diag, n);

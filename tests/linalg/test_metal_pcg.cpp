@@ -14,19 +14,61 @@
 using namespace vela;
 using namespace vela::linalg;
 
-void checkSolver(const std::string& method, const char* option, int cycles = 1) {
-    SolverControls c;
-    const bool pressure = method == "MetalPCG";
-    c.solver = method;
-    if (method == "MetalSmoothSolver") {
-        c.smoother = option;
-        c.preconditioner = "none";
-    } else {
-        c.preconditioner = option;
+struct Model {
+    PolyMesh mesh;
+    LduAddressing addr;
+    LduMatrix A;
+    test::HostLdu host;
+
+    Model(int nx, int ny, int nz, double convection, double anisotropyZ = 1)
+        : mesh(makeBoxMesh(nx, ny, nz)),
+          addr(LduAddressing::fromMesh(mesh)),
+          A(addr),
+          host(test::modelMatrix(mesh, true, convection, anisotropyZ)) {
+        host.upload(A);
     }
-    c.nVcycles = cycles;
+    explicit Model(int side, double convection = 0) : Model(side, side, side, convection) {}
+};
+
+SolverControls controls(const std::string& method, const std::string& preconditioner) {
+    SolverControls c;
+    c.solver = method;
+    c.preconditioner = preconditioner;
     c.tolerance = 1e-10;
     c.relTol = 0;
+    return c;
+}
+
+std::vector<double> wave(int n) {
+    std::vector<double> x(n);
+    for (int i = 0; i < n; ++i) x[i] = std::sin(0.17 * i);
+    return x;
+}
+
+struct Result {
+    SolverPerformance perf;
+    MetalStats stats;
+    std::vector<double> x;
+};
+
+// Solves A x = b from zero. The solver may throw.
+Result solveFor(LinearSolver& solver, const LduMatrix& A, const std::vector<double>& b) {
+    Result r;
+    Array<scalar> source(b), x(std::vector<double>(b.size(), 0));
+    struct Collect {
+        explicit Collect(MetalStats& stats) { metalStats = &stats; }
+        ~Collect() { metalStats = nullptr; }
+    } collect(r.stats);
+    r.perf = solver.solve(A, x.span(), source.cspan());
+    r.x = x.toHost();
+    return r;
+}
+
+void checkSolver(const std::string& method, const char* option, int cycles = 1) {
+    const bool pressure = method == "MetalPCG", smoother = method == "MetalSmoothSolver";
+    auto c = controls(method, smoother ? "none" : option);
+    if (smoother) c.smoother = option;
+    c.nVcycles = cycles;
     auto solver = makeSolver(c);
     // Shrink again after a larger hierarchy has borrowed the finest matrix.
     const std::vector<int> sides = c.preconditioner == "GAMG" ? std::vector<int>{8, 9, 16, 17, 41, 65, 8, 3}
@@ -35,19 +77,10 @@ void checkSolver(const std::string& method, const char* option, int cycles = 1) 
     for (int side : sides) {
         // A 65x65 plane exercises regular interiors and CSR edges together.
         const bool plane = side == 65;
-        auto mesh = makeBoxMesh(side, side, plane ? 1 : side);
-        auto addr = LduAddressing::fromMesh(mesh);
-        LduMatrix A(addr);
-        auto host = test::modelMatrix(mesh, true, pressure ? 0 : 0.15);
-        host.upload(A);
-        const int n = mesh.nCells;
-        std::vector<double> exact(n);
-        for (int i = 0; i < n; ++i) exact[i] = std::sin(0.17 * i);
-        Array<scalar> b(host.mul(exact)), x(std::vector<double>(n, 0));
-        MetalStats stats;
-        metalStats = &stats;
-        auto perf = solver->solve(A, x.span(), b.cspan());
-        metalStats = nullptr;
+        Model m(side, side, plane ? 1 : side, pressure ? 0 : 0.15);
+        const int n = m.mesh.nCells;
+        const auto b = m.host.mul(wave(n));
+        const auto [perf, stats, x] = solveFor(*solver, m.A, b);
         CHECK(perf.converged);
         CHECK(stats.gpuSystems == 1);
         CHECK(stats.matrixSeconds > 0 && stats.residualSeconds > 0);
@@ -61,12 +94,11 @@ void checkSolver(const std::string& method, const char* option, int cycles = 1) 
         if (plane) CHECK(stats.regularRows == (side - 2) * (side - 2));
         if (c.preconditioner == "GAMG" || c.preconditioner == "DIC" || c.preconditioner == "DILU")
             CHECK(stats.preconditionerDispatches > 0);
-        auto ax = host.mul(x.toHost());
+        const auto ax = m.host.mul(x);
         double rr = 0, bb = 0;
         for (int i = 0; i < n; ++i) {
-            double diff = ax[i] - b.data()[i];
-            rr += diff * diff;
-            bb += b.data()[i] * b.data()[i];
+            rr += (ax[i] - b[i]) * (ax[i] - b[i]);
+            bb += b[i] * b[i];
         }
         std::printf("%s %s cells=%d groups=%d relativeResidual=%.8g\n", method.c_str(), option, n, stats.maxGroups,
                     std::sqrt(rr / bb));
@@ -74,55 +106,23 @@ void checkSolver(const std::string& method, const char* option, int cycles = 1) 
     }
 }
 
-struct Model {
-    PolyMesh mesh;
-    LduAddressing addr;
-    LduMatrix A;
-    test::HostLdu host;
-
-    Model(int side, double convection, double anisotropyZ = 1)
-        : mesh(makeBoxMesh(side, side, side)),
-          addr(LduAddressing::fromMesh(mesh)),
-          A(addr),
-          host(test::modelMatrix(mesh, true, convection, anisotropyZ)) {
-        host.upload(A);
-    }
-};
-
-SolverControls controls(const std::string& method, const std::string& preconditioner) {
-    SolverControls c;
-    c.solver = method;
-    c.preconditioner = preconditioner;
-    c.tolerance = 1e-10;
-    c.relTol = 0;
-    return c;
-}
-
 // The constant shift alone solves a system with a uniform solution.
 void checkUniform() {
-    Model m(17, 0);
-    const int n = m.mesh.nCells;
-    Array<scalar> b(m.host.mul(std::vector<double>(n, 3))), x(std::vector<double>(n, 0));
-    MetalStats stats;
-    metalStats = &stats;
-    auto perf = makeSolver(controls("MetalPCG", "GAMG"))->solve(m.A, x.span(), b.cspan());
-    metalStats = nullptr;
+    Model m(17);
+    const std::vector<double> exact(m.mesh.nCells, 3);
+    const auto [perf, stats, x] = solveFor(*makeSolver(controls("MetalPCG", "GAMG")), m.A, m.host.mul(exact));
     CHECK(perf.converged);
-    CHECK(test::maxAbsDiff(std::vector<double>(n, 3), x.toHost()) <= 1e-9);
+    CHECK(test::maxAbsDiff(exact, x) <= 1e-9);
     std::printf("uniform solution iterations=%d residual=%.3g\n", int(perf.nIterations), double(perf.finalResidual));
 }
 
 // As in the CPU solvers, maxIter ends the solve without an error.
 void checkMaxIter() {
     for (const char* preconditioner : {"diagonal", "GAMG"}) {
-        Model m(41, 0);
-        const int n = m.mesh.nCells;
-        std::vector<double> exact(n);
-        for (int i = 0; i < n; ++i) exact[i] = std::sin(0.17 * i);
-        Array<scalar> b(m.host.mul(exact)), x(std::vector<double>(n, 0));
+        Model m(41);
         auto c = controls("MetalPCG", preconditioner);
         c.maxIter = preconditioner[0] == 'd' ? 30 : 3;
-        auto perf = makeSolver(c)->solve(m.A, x.span(), b.cspan());
+        const auto perf = solveFor(*makeSolver(c), m.A, m.host.mul(wave(m.mesh.nCells))).perf;
         CHECK(!perf.converged);
         CHECK(perf.nIterations == c.maxIter);
         CHECK(perf.finalResidual < perf.initialResidual);
@@ -131,17 +131,10 @@ void checkMaxIter() {
 
 // More BiCG restarts than the limit on completed corrections.
 void checkRestarts() {
-    Model m(40, 0.15, 300);
-    const int n = m.mesh.nCells;
-    std::vector<double> exact(n);
-    for (int i = 0; i < n; ++i) exact[i] = std::sin(0.17 * i);
-    Array<scalar> b(m.host.mul(exact)), x(std::vector<double>(n, 0));
+    Model m(40, 40, 40, 0.15, 300);
     auto c = controls("MetalPBiCG", "diagonal");
     c.maxIter = 20000;
-    MetalStats stats;
-    metalStats = &stats;
-    auto perf = makeSolver(c)->solve(m.A, x.span(), b.cspan());
-    metalStats = nullptr;
+    const auto [perf, stats, x] = solveFor(*makeSolver(c), m.A, m.host.mul(wave(m.mesh.nCells)));
     CHECK(perf.converged);
     CHECK(stats.corrections > 16);
     std::printf("MetalPBiCG restarts corrections=%d iterations=%d\n", stats.corrections, stats.iterations);
@@ -149,17 +142,14 @@ void checkRestarts() {
 
 // At the rounding limit of FP64 the solve ends unconverged, without an error.
 void checkRoundingLimit() {
-    Model m(17, 0);
-    const int n = m.mesh.nCells;
-    std::vector<double> exact(n);
-    for (int i = 0; i < n; ++i) exact[i] = std::sin(0.17 * i);
-    Array<scalar> b(m.host.mul(exact)), x(std::vector<double>(n, 0));
+    Model m(17);
+    const auto exact = wave(m.mesh.nCells);
     auto c = controls("MetalPCG", "GAMG");
     c.tolerance = 1e-30;
-    auto perf = makeSolver(c)->solve(m.A, x.span(), b.cspan());
+    const auto [perf, stats, x] = solveFor(*makeSolver(c), m.A, m.host.mul(exact));
     CHECK(!perf.converged);
     CHECK(perf.finalResidual < 1e-14);
-    CHECK(test::maxAbsDiff(exact, x.toHost()) <= 1e-12);
+    CHECK(test::maxAbsDiff(exact, x) <= 1e-12);
 }
 
 // What stays on the GPU between solves must follow the matrix: components
@@ -175,14 +165,10 @@ int checkReuse(std::initializer_list<int> rounds) {
     auto smoother = controls("MetalSmoothSolver", "none");
     smoother.smoother = "GaussSeidel";
     velocity.push_back(makeSolver(smoother));
-    const auto check = [](const Array<scalar>& x, const std::vector<double>& exact) {
-        CHECK(test::maxAbsDiff(exact, x.toHost()) <= 1e-7);
-    };
     const auto meshA = makeBoxMesh(12, 12, 12), meshB = makeBoxMesh(8, 12, 18);
     const auto addrA = LduAddressing::fromMesh(meshA), addrB = LduAddressing::fromMesh(meshB);
     const int n = meshA.nCells;
-    std::vector<double> exact(n);
-    for (int i = 0; i < n; ++i) exact[i] = std::sin(0.17 * i);
+    const auto exact = wave(n);
     for (int round : rounds) {
         iterations = 0;
         const bool first = round != 2;
@@ -196,9 +182,9 @@ int checkReuse(std::initializer_list<int> rounds) {
                 for (auto* values : {&host.diag, &host.upper, &host.lower})
                     for (auto& v : *values) v = -v;
             host.upload(A);
-            Array<scalar> b(host.mul(exact)), x(std::vector<double>(n, 0));
-            CHECK(pressure->solve(A, x.span(), b.cspan()).converged);
-            check(x, exact);
+            const auto r = solveFor(*pressure, A, host.mul(exact));
+            CHECK(r.perf.converged);
+            CHECK(test::maxAbsDiff(exact, r.x) <= 1e-7);
         }
         LduMatrix A(addr);
         auto host = test::modelMatrix(mesh, true, 0.1 * (1 + round));
@@ -224,7 +210,7 @@ int checkReuse(std::initializer_list<int> rounds) {
                 CHECK(perf.converged);
                 iterations += perf.nIterations;
             }
-            for (const auto& x : xs) check(x, exact);
+            for (const auto& x : xs) CHECK(test::maxAbsDiff(exact, x.toHost()) <= 1e-7);
         }
     }
     return iterations;
@@ -233,10 +219,9 @@ int checkReuse(std::initializer_list<int> rounds) {
 // Pressure correctors solve the same matrix again, held by a new object and
 // solved by another solver (pFinal). Only an identical one may skip the setup.
 void checkSameMatrix() {
-    Model first(17, 0), other(12, 0);
+    Model first(17), other(12);
     const int n = first.mesh.nCells;
-    std::vector<double> exact(n);
-    for (int i = 0; i < n; ++i) exact[i] = std::sin(0.17 * i);
+    const auto exact = wave(n);
     auto p = makeSolver(controls("MetalPCG", "GAMG"));
     auto last = controls("MetalPCG", "GAMG");
     last.tolerance = 1e-11;
@@ -244,14 +229,11 @@ void checkSameMatrix() {
     const auto solve = [&](LinearSolver& solver, const test::HostLdu& host, bool reused) {
         LduMatrix A(first.addr);
         host.upload(A);
-        Array<scalar> b(host.mul(exact)), x(std::vector<double>(n, 0));
-        MetalStats stats;
-        metalStats = &stats;
-        CHECK(solver.solve(A, x.span(), b.cspan()).converged);
-        metalStats = nullptr;
+        const auto [perf, stats, x] = solveFor(solver, A, host.mul(exact));
+        CHECK(perf.converged);
         CHECK(stats.reusedMatrices == int(reused));
-        CHECK(test::maxAbsDiff(exact, x.toHost()) <= 1e-7);
-        return std::make_pair(stats.iterations, x.toHost());
+        CHECK(test::maxAbsDiff(exact, x) <= 1e-7);
+        return std::make_pair(stats.iterations, x);
     };
     const auto fresh = solve(*p, first.host, false);
     const auto again = solve(*p, first.host, true);
@@ -275,9 +257,7 @@ void checkSameMatrix() {
     solve(*scaledSolver, changed, false);
     solve(*p, first.host, false);
     for (auto* m : {&first, &other}) {
-        const int size = m->mesh.nCells;
-        Array<scalar> b(std::vector<double>(size, 1)), x(std::vector<double>(size, 0));
-        makeSolver(controls("MetalPBiCGStab", "diagonal"))->solve(m->A, x.span(), b.cspan());
+        solveFor(*makeSolver(controls("MetalPBiCGStab", "diagonal")), m->A, std::vector<double>(m->mesh.nCells, 1));
         CHECK(solve(*p, first.host, false) == fresh);
     }
 }
@@ -285,25 +265,20 @@ void checkSameMatrix() {
 // Uneven aggregates restrict in two dispatches, even ones in one. Either way
 // the cycle has to stay a good preconditioner.
 void checkSplitRestriction() {
-    Model m(17, 0);
-    const int n = m.mesh.nCells;
-    std::vector<double> exact(n);
-    for (int i = 0; i < n; ++i) exact[i] = std::sin(0.17 * i);
+    Model m(17);
+    const auto exact = wave(m.mesh.nCells);
     for (int cycles : {1, 2}) {
         for (bool scattered : {false, true}) {
             auto c = controls("MetalPCG", "GAMG");
             c.nVcycles = cycles;
             c.agglomerationOrder = scattered ? "scattered" : "cellNumber";
-            Array<scalar> b(m.host.mul(exact)), x(std::vector<double>(n, 0));
-            MetalStats stats;
-            metalStats = &stats;
-            CHECK(makeSolver(c)->solve(m.A, x.span(), b.cspan()).converged);
-            metalStats = nullptr;
+            const auto [perf, stats, x] = solveFor(*makeSolver(c), m.A, m.host.mul(exact));
+            CHECK(perf.converged);
             std::printf("cycles=%d scattered=%d split levels=%d iterations=%d\n", cycles, scattered, stats.splitLevels,
                         stats.iterations);
             CHECK((stats.splitLevels > 0) == scattered);
             CHECK(stats.iterations <= 20);
-            CHECK(test::maxAbsDiff(exact, x.toHost()) <= 1e-7);
+            CHECK(test::maxAbsDiff(exact, x) <= 1e-7);
         }
     }
 }
@@ -312,38 +287,23 @@ void checkSplitRestriction() {
 // coarse levels of such a matrix still use it, and so does the next matrix in
 // the same buffers.
 void checkFarColumns() {
-    struct Slab {
-        PolyMesh mesh;
-        LduAddressing addr;
-        LduMatrix A;
-        test::HostLdu host;
-        Slab(int nx, int ny, double convection)
-            : mesh(makeBoxMesh(nx, ny, 2)),
-              addr(LduAddressing::fromMesh(mesh)),
-              A(addr),
-              host(test::modelMatrix(mesh, true, convection)) {
-            host.upload(A);
-        }
-    };
-    const auto check = [](Slab& m, const std::string& method, const std::string& preconditioner, bool far) {
+    const auto check = [](Model& m, const std::string& method, const std::string& preconditioner, bool far) {
         const int n = m.mesh.nCells;
-        std::vector<double> exact(n);
-        for (int i = 0; i < n; ++i) exact[i] = std::sin(0.17 * i);
-        Array<scalar> b(m.host.mul(exact)), x(std::vector<double>(n, 0));
-        MetalStats stats;
-        metalStats = &stats;
-        CHECK(makeSolver(controls(method, preconditioner))->solve(m.A, x.span(), b.cspan()).converged);
-        metalStats = nullptr;
+        const auto exact = wave(n);
+        const auto [perf, stats, x] = solveFor(*makeSolver(controls(method, preconditioner)), m.A, m.host.mul(exact));
+        CHECK(perf.converged);
         std::printf("%s %s n=%d far=%d near levels=%d/%d SpMV error=%.2e iterations=%d\n", method.c_str(),
-                    preconditioner.c_str(), n, far, stats.nearLevels, stats.levels, stats.maxSpmvError, stats.iterations);
+                    preconditioner.c_str(), n, far, stats.nearLevels, stats.levels, stats.maxSpmvError,
+                    stats.iterations);
         CHECK(stats.maxSpmvError < 1e-6);
-        CHECK(test::maxAbsDiff(exact, x.toHost()) <= 1e-6);
+        CHECK(test::maxAbsDiff(exact, x) <= 1e-6);
         if (preconditioner == "GAMG") CHECK(stats.nearLevels == stats.levels - 1 - int(far));
     };
     // One layer is one more than the limit, and exactly the limit.
-    Slab far(256, 128, 0), farConvection(256, 128, 0.15), near(217, 151, 0), nearConvection(217, 151, 0.15);
+    Model far(256, 128, 2, 0), farConvection(256, 128, 2, 0.15), near(217, 151, 2, 0),
+        nearConvection(217, 151, 2, 0.15);
     for (bool wide : {true, false, true}) {
-        Slab &p = wide ? far : near, &u = wide ? farConvection : nearConvection;
+        Model &p = wide ? far : near, &u = wide ? farConvection : nearConvection;
         check(p, "MetalPCG", "GAMG", wide);
         check(p, "MetalPCG", "DIC", wide);
         check(u, "MetalPBiCGStab", "diagonal", wide);
@@ -353,11 +313,9 @@ void checkFarColumns() {
 
 void checkRefused(SolverControls c, double convection = 0) {
     Model m(8, convection);
-    const int n = m.mesh.nCells;
-    Array<scalar> b(std::vector<double>(n, 1)), x(std::vector<double>(n, 0));
     bool refused = false;
     try {
-        makeSolver(c)->solve(m.A, x.span(), b.cspan());
+        solveFor(*makeSolver(c), m.A, std::vector<double>(m.mesh.nCells, 1));
     } catch (const std::exception& e) {
         std::printf("refused: %s\n", e.what());
         refused = true;

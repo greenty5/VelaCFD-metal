@@ -1,6 +1,7 @@
 # Metal linear solvers on macOS
 
-This page and the Metal solvers belong to VelaCFD-metal, an unofficial modified version. They are not part of the original VelaCFD.
+This page and the Metal solvers belong to VelaCFD-metal, an unofficial modified version. They are not part of the
+original VelaCFD.
 
 Experimental. On Apple Silicon Macs, the linear systems for pressure and velocity can be solved on the GPU with Metal.
 Everything else (discretisation, matrix assembly, boundary conditions, output) runs on the CPU backend. This page covers
@@ -10,7 +11,7 @@ what is supported, how to build and select the solvers, and what was measured.
 
 - macOS 15 or newer on Apple Silicon, in a double-precision CPU build without CUDA or MPI. Only macOS 27 on an M5 Pro
   was tested.
-- Fixed, single-region meshes. Hexahedral, skewed and snappyHexMesh meshes were tested.
+- Fixed, single-region meshes. Hexahedral, skewed, snappyHexMesh and tetrahedral meshes were tested.
 - The scalar pressure `p` and the velocity `U` solved component by component. Other fields, such as `p_rgh`, `k` or
   `epsilon`, keep their usual CPU solvers.
 
@@ -26,7 +27,8 @@ by less than 10%, or 16 corrections that reach it.
 One correction runs at most 5000 iterations before the residual is recomputed in double precision, and `MetalPBiCG`
 restarts every 48.
 
-Turbulent cases, moving meshes and long transient runs have not been validated with these solvers.
+Turbulent flow has been tried in two short runs (k-epsilon, and LES with WALE on hexahedra) and in one of 4000 steps
+(WALE on tetrahedra, stable). None of them has been compared with OpenFOAM. Moving meshes have not been tried.
 
 ## Building
 
@@ -43,8 +45,8 @@ OMP_NUM_THREADS=1 ctest --test-dir build-metal --output-on-failure \
 
 The shaders are compiled when the first Metal solve starts, so Xcode is not needed.
 
-A few test data files of the full suite differ only in letter case. On a case-insensitive volume, the macOS default, they
-overwrite each other: Git shows four files as modified, and the tests that read them can fail.
+A few test data files of the full suite differ only in letter case. On a case-insensitive volume, the macOS default,
+they overwrite each other: Git shows four files as modified, and the tests that read them can fail.
 
 ## Selecting the solvers
 
@@ -100,17 +102,17 @@ DILU if the diagonal needs many times more iterations, as with large time steps.
 the GAMG preconditioner. In single runs during development, values from 1.35 to 1.65 gave times within about 7% of each
 other on the meshes below. The sweep and smoother entries of GAMG do not apply to the Metal cycle.
 
-On tetrahedral meshes, first renumber the cells of a copy of the case with `vela renumberMesh -overwrite`, which rewrites
-the mesh and the initial fields. Then add these entries to `p`:
+On tetrahedral meshes, first renumber the cells of a copy of the case with `vela renumberMesh -overwrite`, which
+rewrites the mesh and the initial fields. Then add these entries to `p`:
 
 ```
 agglomerationOrder  scattered;   // default cellNumber
 metalCoarseScale    1.9;
 ```
 
-On 1.1 million renumbered tetrahedra (LES, 20 PIMPLE steps with 2 correctors and 2 non-orthogonal correctors), they halved
-the pressure iterations, from 1984 to 986, and cut the time of the steps from 7.9 s to 5.8 s. Those steps start from
-rest. Once the flow has developed, the systems are easier and the entries save less: 8% over 1000 steps there. On
+On 1.1 million renumbered tetrahedra (LES, 20 PIMPLE steps with 2 correctors and 2 non-orthogonal correctors), they
+halved the pressure iterations, from 1984 to 986, and cut the time of the steps from 7.9 s to 5.8 s. Those steps start
+from rest. Once the flow has developed, the systems are easier and the entries save less: 8% over 1000 steps there. On
 hexahedral and snappyHexMesh meshes keep the defaults: these entries made them slower.
 
 The GPU time is mostly that of reading the matrix. Where all neighbours of a cell are within 32767 cell numbers, the
@@ -149,10 +151,11 @@ more, as they do between any two linear solvers.
 
 ## Performance
 
-Wall time in seconds, including start-up and output, on one Apple M5 Pro (5 super and 10 performance cores, 16 GPU cores,
-24 GB, macOS 27.3) in December 2026. Runs were made one at a time, with the programs alternating. Metal is the median of
-three runs. The references are medians of three to six, from two sessions on the same day. Each column is the fastest configuration
-measured. All flows are laminar.
+Wall time in seconds, including start-up and output, on one Apple M5 Pro (5 super and 10 performance cores, 16 GPU
+cores, 24 GB, macOS 27.3) on 28 December 2026. Runs were made one at a time, with the programs alternating. Metal is the
+median of three runs. The references are medians of three to six, from two sessions on the same day. Each column is the
+fastest configuration measured. All flows are laminar. The speed-ups made after that day (see `changelog.d/`) are not
+included, and some of them also apply to the CPU column.
 
 | Case | Cells | VelaCFD CPU | OpenFOAM MPI | Metal | Time saved over CPU | Against OpenFOAM |
 |---|---:|---:|---:|---:|---:|---|
@@ -165,25 +168,29 @@ measured. All flows are laminar.
 | 2D cavity solved to 1e-9, 20 PIMPLE steps | 99,856 | 5.25 | - | 1.12 | 79% | not measured |
 | | 1,000,000 | 54.35 | 56.3 | 8.93 | 84% | Metal 6.3x faster |
 
-- **Tolerances.** The 2D cavity was solved to 1e-9 with `relTol 0`. The others were solved to 1e-8 with `relTol` 0.01 (p)
-  and 0.1 (U), and 0 in the final corrector of each PIMPLE step. The programs used the same meshes, schemes, tolerances
-  and step counts, but different linear solvers, so their iteration counts differ.
+- **Tolerances.** The 2D cavity was solved to 1e-9 with `relTol 0`. The others were solved to 1e-8 with `relTol` 0.01
+  (p) and 0.1 (U), and 0 in the final corrector of each PIMPLE step. The programs used the same meshes, schemes,
+  tolerances and step counts, but different linear solvers, so their iteration counts differ.
 - **VelaCFD CPU** is the faster of 5 and 8 threads, with `GAMG` for p and PBiCGStab for U, preconditioned by
   DILU, or by the diagonal on the snappyHexMesh meshes, where that was faster. On the 2D cavity, GAMG-preconditioned PCG
   was faster and is shown, at 5 threads.
 - **OpenFOAM** is v2606 in Docker's Linux virtual machine, which had all 15 cores, on 12 ranks: the fastest of four
-  configurations, two with GAMG and two with GAMG-preconditioned PCG for p. On the 2D cavity, nine configurations on 5 to
-  12 ranks were tried once and the best ones repeated. A native macOS build was not measured and may be faster. The
+  configurations, two with GAMG and two with GAMG-preconditioned PCG for p. On the 2D cavity, nine configurations on 5
+  to 12 ranks were tried once and the best ones repeated. A native macOS build was not measured and may be faster. The
   times exclude `decomposePar`.
 - **Metal** is the faster of 5 and 8 CPU threads, with the entries recommended above.
 - **Spread.** OpenFOAM's iteration counts and times changed from run to run for the same input. The ratio to Metal
   ranged from 0.9 to 1.6 on the large backward-facing step, from 1.4 to 2.0 on the large skewed cavity and from 4.3 to
   7.9 on the 2D cavity. GAMG-preconditioned PCG did not converge in OpenFOAM on the 2D cavity.
 
-Metal gains most when the pressure solve dominates: closed domains and tight tolerances. The GPU was busy for 60% of the
-run on the large 2D cavity, but only for 20% to 39% on the six other meshes. The rest is CPU work such as discretisation,
-matrix assembly, multigrid setup and double-precision residuals, which more GPU speed cannot shorten. Expect no gain on
-small meshes: in an earlier version, a 4,096-cell cavity ran faster on the CPU.
+Metal gains most when the pressure solve dominates: closed domains and tight tolerances. The GPU was busy for 60% of
+the run on the large 2D cavity, but only for 20% to 39% on the six other meshes. The rest is CPU work such as
+discretisation, matrix assembly, multigrid setup and double-precision residuals, which more GPU speed cannot shorten.
+Expect no gain on small meshes: in an earlier version, a 4,096-cell cavity ran faster on the CPU.
+
+On the 1.1 million tetrahedra above, with a developed flow, 20 steps of 1 microsecond took 4.6 s with Metal and 10.0 s
+with the CPU solvers, both on 12 threads (1 January 2027, time of the steps, medians of three runs). OpenFOAM was not
+measured there.
 
 With every system solved to 1e-9, the final Metal fields agreed with OpenFOAM's to 1.3e-8 (U) and 8.7e-8 (p) in relative
 L2 norm on the 110k, 262k and 365k-cell cases.
@@ -196,8 +203,10 @@ with OpenFOAM under `/usr/lib/openfoam` and `python3`.
 ```bash
 cd build-metal
 python3 -B ../tests/solvers/metal_mesh_suite.py make CASES_DIR OPENFOAM_IMAGE
-python3 -B ../tests/solvers/metal_mesh_suite.py run CASES_DIR RUN_DIR 3 step1m,skew1m,snappy1m gamg:8 gamg:8:U.preconditioner=diagonal metal:8
-python3 -B ../tests/solvers/openfoam_mpi.py CASES_DIR OPENFOAM_IMAGE 3 step1m,skew1m,snappy1m gamg:12 mix:12 pcg:12 sym:12
+python3 -B ../tests/solvers/metal_mesh_suite.py run CASES_DIR RUN_DIR 3 step1m,skew1m,snappy1m \
+  gamg:8 gamg:8:U.preconditioner=diagonal metal:8
+python3 -B ../tests/solvers/openfoam_mpi.py CASES_DIR OPENFOAM_IMAGE 3 step1m,skew1m,snappy1m \
+  gamg:12 mix:12 pcg:12 sym:12
 python3 -B ../tests/solvers/metal_cpu_threads.py CAVITY_DIR 1000 20 3 cpu:5 gamg:5 metal:5 metal:8
 SUITE_TIGHT=1 python3 -B ../tests/solvers/openfoam_mpi.py CAVITY_DIR OPENFOAM_IMAGE 3 template symmix:12 mix:8
 ```
@@ -218,5 +227,5 @@ and a coloured Gauss-Seidel GAMG smoother to OpenFOAM 11. It is independent of t
 
 The GAMG preconditioner reuses the CPU hierarchy. It keeps every other level, about 4x coarsening, and smooths with two
 steps of an optimal fourth-kind Chebyshev polynomial (Lottes, 2022) before and after each coarse correction. Unlike
-Gauss-Seidel this needs no cell colouring, so each step is one dispatch on any mesh. Before each correction, the constant
-part of the error is removed in double precision, because it converges slowly in closed domains.
+Gauss-Seidel this needs no cell colouring, so each step is one dispatch on any mesh. Before each correction, the
+constant part of the error is removed in double precision, because it converges slowly in closed domains.

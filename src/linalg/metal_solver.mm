@@ -33,6 +33,7 @@ using namespace metal;
 // The time of the kernels is that of their memory traffic. Where every column
 // is near its row, cols holds the 16-bit distances instead of the columns.
 constant bool nearColumns [[function_constant(0)]];
+constant int bicgRestart [[function_constant(1)]];
 inline int column(device const int* cols, int row, int j) {
     return nearColumns ? row + ((device const short*)cols)[j] : cols[j];
 }
@@ -286,6 +287,16 @@ public:
     }
 };
 
+// Seconds since the construction or the last call.
+struct Lap {
+    using Clock = std::chrono::steady_clock;
+    Clock::time_point last = Clock::now();
+    double operator()() {
+        const auto now = Clock::now();
+        return std::chrono::duration<double>(now - std::exchange(last, now)).count();
+    }
+};
+
 struct Context {
     id<MTLDevice> device = MTLCreateSystemDefaultDevice();
     id<MTLCommandQueue> queue = [device newCommandQueue];
@@ -317,6 +328,7 @@ struct Context {
             NSError* failure = nil;
             auto constants = [MTLFunctionConstantValues new];
             [constants setConstantValue:&nearColumns type:MTLDataTypeBool atIndex:0];
+            [constants setConstantValue:&bicgRestart type:MTLDataTypeInt atIndex:1];
             auto function = [library newFunctionWithName:name constantValues:constants error:&failure];
             auto state = function ? [device newComputePipelineStateWithFunction:function error:&failure] : nil;
             if (!state) throw std::runtime_error(failure.localizedDescription.UTF8String);
@@ -335,11 +347,31 @@ struct Context {
 
     template <class T>
     T* reserve(int slot, int n) {
-        const size_t bytes = sizeof(T) * std::max(n, 1);
-        if (buffers[slot].length < bytes)
-            buffers[slot] = [device newBufferWithLength:bytes options:MTLResourceStorageModeShared];
-        if (!buffers[slot]) throw std::runtime_error("Metal allocation failed");
-        return static_cast<T*>(buffers[slot].contents);
+        return reserveBuffer<T>(device, buffers[slot], n);
+    }
+
+    // Runs one command buffer to its end. encode(encoder) returns the number
+    // of dispatches it encoded.
+    template <class Encode>
+    void run(const Encode& encode) {
+        Lap lap;
+        auto command = [queue commandBuffer];
+        auto encoder = [command computeCommandEncoder];
+        if (!encoder) throw std::runtime_error("Metal encoder unavailable");
+        const int launches = encode(encoder);
+        [encoder endEncoding];
+        [command commit];
+        const double encodeSeconds = lap();
+        [command waitUntilCompleted];
+        if (metalStats) {
+            const double gpuTime = command.GPUEndTime - command.GPUStartTime;
+            ++metalStats->batches;
+            metalStats->dispatches += launches;
+            metalStats->encodeSeconds += encodeSeconds;
+            metalStats->gpuSeconds += gpuTime;
+            metalStats->waitSeconds += lap() - gpuTime;
+        }
+        if (command.status != MTLCommandBufferStatusCompleted) throw std::runtime_error("Metal command failed");
     }
 
     enum Mode { Pressure = -1, BiCGStab, BiCG, GaussSeidel, SymGaussSeidel };
@@ -372,14 +404,8 @@ struct Context {
         }
         // Batch iterations to avoid a CPU round trip for every dot product.
         int k = 0;
-        using Clock = std::chrono::steady_clock;
-        auto stats = metalStats;
-        do {
+        const auto encodeBatch = [&](id<MTLComputeCommandEncoder> encoder) {
             int launches = 0;
-            const auto start = stats ? Clock::now() : Clock::time_point{};
-            auto command = [queue commandBuffer];
-            auto encoder = [command computeCommandEncoder];
-            if (!encoder) throw std::runtime_error("Metal encoder unavailable");
             auto mainPipeline = (mode == Pressure ? multi : velocity)[nearColumns];
             [encoder setComputePipelineState:mainPipeline];
             for (int i = 0; i < (mode == Pressure ? 12 : 17); ++i)
@@ -422,7 +448,7 @@ struct Context {
                     // The highest colour has no later neighbours.
                     for (int c = colors - 2; c >= 0; --c) sweep(2, c);
                 }
-                if (stats) stats->preconditionerDispatches += launches - before;
+                if (metalStats) metalStats->preconditionerDispatches += launches - before;
                 [encoder setComputePipelineState:mainPipeline];
             };
             if (!limit)
@@ -472,20 +498,10 @@ struct Context {
                 launch(5, 1);       // convergence and beta
                 launch(6, groups);  // direction
             }
-            [encoder endEncoding];
-            [command commit];
-            const auto submitted = stats ? Clock::now() : Clock::time_point{};
-            [command waitUntilCompleted];
-            if (stats) {
-                const double gpuTime = command.GPUEndTime - command.GPUStartTime;
-                ++stats->batches;
-                stats->dispatches += launches;
-                stats->encodeSeconds += std::chrono::duration<double>(submitted - start).count();
-                stats->gpuSeconds += gpuTime;
-                stats->waitSeconds += std::chrono::duration<double>(Clock::now() - submitted).count() - gpuTime;
-            }
-            if (command.status != MTLCommandBufferStatusCompleted) throw std::runtime_error("Metal command failed");
-        } while (!state->steps && k < limit);
+            return launches;
+        };
+        do run(encodeBatch);
+        while (!state->steps && k < limit);
         if (state->steps < 0) throw std::runtime_error("Metal Krylov breakdown");
         // Out of iterations, the iterate is still a valid correction.
         return state->steps ? state->steps : k;
@@ -495,23 +511,14 @@ struct Context {
         if (n > smallGrid) return dispatchMulti(n, limit);
         int* steps = reserve<int>(6, 1);
         *steps = 0;
-        auto command = [queue commandBuffer];
-        auto encoder = [command computeCommandEncoder];
-        if (!encoder) throw std::runtime_error("Metal encoder unavailable");
-        [encoder setComputePipelineState:pipeline];
-        for (int i = 0; i < 7; ++i) [encoder setBuffer:buffers[i] offset:0 atIndex:i];
-        int args[] = {n, limit};
-        [encoder setBytes:args length:sizeof(args) atIndex:7];
-        [encoder dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-        [encoder endEncoding];
-        [command commit];
-        [command waitUntilCompleted];
-        if (command.status != MTLCommandBufferStatusCompleted) throw std::runtime_error("Metal command failed");
-        if (metalStats) {
-            ++metalStats->batches;
-            ++metalStats->dispatches;
-            metalStats->gpuSeconds += command.GPUEndTime - command.GPUStartTime;
-        }
+        run([&](id<MTLComputeCommandEncoder> encoder) {
+            [encoder setComputePipelineState:pipeline];
+            for (int i = 0; i < 7; ++i) [encoder setBuffer:buffers[i] offset:0 atIndex:i];
+            int args[] = {n, limit};
+            [encoder setBytes:args length:sizeof(args) atIndex:7];
+            [encoder dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            return 1;
+        });
         if (limit && !*steps) throw std::runtime_error("Metal PCG breakdown");
         return *steps;
     }
@@ -571,11 +578,8 @@ int upload(Context& gpu, const LduMatrix& A, const Method& method, double sign, 
     if (gpu.rowsId != id) {
         gpu.rowsId = 0;
         auto offsets = gpu.reserve<int>(0, n + 1);
-        gpu.nearColumns = columnsAreNear(m.addr, n);
-        void* cols = gpu.nearColumns ? static_cast<void*>(gpu.reserve<short>(1, entries))
-                                     : gpu.reserve<int>(1, entries);
         parallel_for(n + 1, [=](label i) { offsets[i] = m.addr.rowOffsets[i]; });
-        copyColumns(m.addr, n, gpu.nearColumns, cols);
+        gpu.nearColumns = storeColumns(gpu.device, m.addr, n, gpu.buffers[1]);
         gpu.rowsId = id;
     }
     sameOffDiagonals = sameOffDiagonals && gpu.sign == sign;
@@ -639,23 +643,12 @@ double residualNoise(const LduMatrix& A, Span<const scalar> x, Span<const scalar
 }
 
 void printProfile(const std::string& name, const MetalStats& s) {
-    std::printf(
-        "MetalProfile %s levels=%d reused=%d iterations=%d dispatches=%d precon=%d batches=%d gpu_s=%.9g "
-        "encode_s=%.9g wait_s=%.9g matrix_s=%.9g hierarchy_s=%.9g cycle_s=%.9g residual_s=%.9g solve_s=%.9g\n",
-        name.c_str(), s.levels, s.reusedMatrices, s.iterations, s.dispatches, s.preconditionerDispatches, s.batches,
-        s.gpuSeconds, s.encodeSeconds, s.waitSeconds, s.matrixSeconds, s.hierarchySeconds, s.cycleSeconds,
-        s.residualSeconds, s.solveSeconds);
+    std::printf("MetalProfile %s levels=%d reused=%d iterations=%d dispatches=%d precon=%d batches=%d gpu_s=%.9g "
+                "encode_s=%.9g wait_s=%.9g matrix_s=%.9g hierarchy_s=%.9g cycle_s=%.9g residual_s=%.9g solve_s=%.9g\n",
+                name.c_str(), s.levels, s.reusedMatrices, s.iterations, s.dispatches, s.preconditionerDispatches,
+                s.batches, s.gpuSeconds, s.encodeSeconds, s.waitSeconds, s.matrixSeconds, s.hierarchySeconds,
+                s.cycleSeconds, s.residualSeconds, s.solveSeconds);
 }
-
-// Seconds since the construction or the last call.
-struct Lap {
-    using Clock = std::chrono::steady_clock;
-    Clock::time_point last = Clock::now();
-    double operator()() {
-        const auto now = Clock::now();
-        return std::chrono::duration<double>(now - std::exchange(last, now)).count();
-    }
-};
 
 // Collects statistics for one solve: the caller's, or local ones to print
 // with VELA_METAL_PROFILE=1.

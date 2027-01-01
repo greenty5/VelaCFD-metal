@@ -6,7 +6,8 @@ Run from the directory of a build with both OpenMP and Metal:
 python3 -B ../tests/solvers/metal_cpu_threads.py FRESH_DIR SIDE STEPS REPEATS MODE... > results.csv
 MODE is cpu:THREADS (GAMG-PCG and DILU-PBiCGStab), gamg:THREADS (GAMG and symGaussSeidel) or
 metal:THREADS[:KEY=VALUE...] (GAMG-PCG and diagonal PBiCGStab, with the host threads and entries of the pressure
-solver; U.preconditioner=DILU changes that of U). The first MODE is the reference for the field differences. FRESH_DIR/template is the case, which openfoam_mpi.py can run as well.
+solver; U.preconditioner=DILU changes that of U). The first MODE is the reference for the field differences.
+FRESH_DIR/template is the case, which openfoam_mpi.py can run as well.
 The time step keeps nu*dt/h^2 = 10: with two pressure corrections, 1000 x 1000 cells diverged at 30 and at 100.
 """
 import csv
@@ -18,13 +19,7 @@ import subprocess
 import sys
 import time
 
-from metal_mesh_suite import latest, values
-
-
-def norm_difference(reference, case, name):
-    a, b = [values(latest(c)/name) for c in (reference, case)]
-    x, y = (a[0], b[0]) if name == 'p' else (0., 0.)
-    return (sum(((u-x)-(v-y))**2 for u, v in zip(a, b))/sum((u-x)**2 for u in a))**0.5
+from metal_mesh_suite import latest, relative_l2
 
 
 def configure(case, metal, options):
@@ -100,8 +95,8 @@ def main(root, side, steps, repeats, modes):
                 shutil.rmtree(case)  # Repeats are deterministic; keep the logs and the first fields.
         for mode in modes:
             for name in ('U', 'p'):
-                rows[mode][name+'_rel_L2'] = '' if trial else norm_difference(
-                    root/f"{re.sub('[:=]', '_', modes[0])}_0", root/f"{re.sub('[:=]', '_', mode)}_0", name)
+                rows[mode][name+'_rel_L2'] = '' if trial else relative_l2(
+                    *(latest(root/f"{re.sub('[:=]', '_', m)}_0") for m in (modes[0], mode)), name, closed=True)
             if out is None:
                 out = csv.DictWriter(sys.stdout, fieldnames=rows[mode].keys())
                 out.writeheader()
